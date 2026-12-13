@@ -928,6 +928,8 @@ const ControlPage = () => {
       ? params.sessionId.trim()
       : ''
   const [sessionMeta, setSessionMeta] = useState(null)
+  const activityEnded = sessionMeta?.status === 'ended'
+  const [changingAccess, setChangingAccess] = useState(false)
   const [recognitionLanguageHints, setRecognitionLanguageHints] = useState([])
   const [output, setOutput] = useState(null)
   const [lines, setLines] = useState([])
@@ -1997,6 +1999,13 @@ const ControlPage = () => {
   }, [clearPendingLineClick, clearTranscriptionContextSaveTimer, releaseMicrophoneCapture])
 
   useEffect(() => {
+    if (activityEnded) {
+      releaseMicrophoneCapture()
+      setMicDiagnostics(prev => ({...prev, active: false}))
+      autoStartedTranscriptionRef.current = false
+      projectorStartedTranscriptionRef.current = false
+      return
+    }
     if (captureRecovery.desired || captureStateRef.current.starting) return
     if (transcription.active || transcription.status === 'connecting') {
       return
@@ -2006,7 +2015,7 @@ const ControlPage = () => {
     if (state?.mediaStream || state?.audioContext || state?.captureNode) {
       releaseMicrophoneCapture()
     }
-  }, [captureRecovery, releaseMicrophoneCapture, transcription.active, transcription.status])
+  }, [activityEnded, captureRecovery, releaseMicrophoneCapture, transcription.active, transcription.status])
 
   useEffect(() => {
     if (!transcription.error) {
@@ -2068,7 +2077,7 @@ const ControlPage = () => {
   }
 
   const handleToggleDisplay = () => {
-    if (!socketRef.current || !sessionId) return
+    if (activityEnded || !socketRef.current || !sessionId) return
     const nextState = !displayEnabled
     socketRef.current.emit('setDisplay', {
       sessionId,
@@ -2337,7 +2346,7 @@ const ControlPage = () => {
 
       if (!editingField && (event.metaKey || event.ctrlKey) && key === 'm') {
         event.preventDefault()
-        if (!socketRef.current) return
+        if (activityEnded || !socketRef.current) return
         const nextState = !displayEnabled
         socketRef.current.emit('setDisplay', {
           sessionId,
@@ -2385,6 +2394,7 @@ const ControlPage = () => {
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [
     sessionId,
+    activityEnded,
     displayEnabled,
     editingModeEnabled,
     historyState.canUndo,
@@ -2395,6 +2405,10 @@ const ControlPage = () => {
   ])
 
   const handleStartLiveTranscription = async (options = {}) => {
+    if (activityEnded) {
+      setStatus({kind: 'info', message: '請先到設定 → 活動管理重新開放活動'})
+      return false
+    }
     const autoFollow = options.autoFollow === true
     const selectedSourceLanguage = options.languageOverride || transcription.language || 'zh-TW'
     if (!socketRef.current || !sessionId) {
@@ -4427,19 +4441,31 @@ const ControlPage = () => {
     )
   }
 
-  const handleEndSession = async () => {
-    if (!sessionId) return
-    const confirmed = window.confirm(
-      '停止外部字幕輸出後，檢視端與投影端網址仍可使用。要繼續嗎？',
-    )
-    if (!confirmed) return
-    await performSessionMutation(
-      () =>
-        fetch(`/api/session/${sessionId}/end`, {
+  const changePublicAccess = async (links) => {
+    if (!sessionId || changingAccess) return
+    const ending = links === 'end'
+    const notice = ending
+      ? '確定要結束整場活動嗎？所有場次的觀眾與投影連結會立即停用，並停止收音。劇本、翻譯、設定與錄音都會保留。'
+      : links === 'rotate'
+        ? '要更新所有場次的 QR Code 並立即顯示目前字幕嗎？舊觀眾連結、自訂入口和投影連結都會失效，請重新分享。'
+        : '要沿用原連結並立即顯示目前字幕嗎？曾取得任何場次連結或 QR Code 的人都能再次開啟。'
+    if (!window.confirm(notice)) return
+    setChangingAccess(true)
+    try {
+      await performSessionMutation(
+        () => fetch(`/api/session/${sessionId}/${ending ? 'end' : 'reopen'}`, {
           method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: ending ? undefined : JSON.stringify({links}),
         }),
-      { successMessage: '外部字幕已停止顯示' },
-    )
+        {successMessage: ending ? '活動已結束，所有觀看權限已收回'
+          : links === 'rotate' ? '已重新開放，請從分享面板取得新網址與 QR Code' : '已重新開放，請重新開啟原連結'},
+      )
+    } catch {
+      // performSessionMutation displays the server error.
+    } finally {
+      setChangingAccess(false)
+    }
   }
 
   const currentLine = lines[liveCurrentIndex] || null
@@ -4693,7 +4719,7 @@ const ControlPage = () => {
               <div className="input-group">
                 <label htmlFor="viewer-alias">目前場次觀眾網址</label>
                 <p className="input-note">
-                  每個場次都有固定網址與 QR code，預設開啟單行。持有連結的人可切換多行，跟隨目前字幕或拖移查看前後文，點「直播」即可回到目前位置。
+                  {activityEnded ? '目前所有連結均已停用。請到「設定 → 活動管理」重新開放。' : '每個場次都有固定網址與 QR code，預設開啟單行。持有連結的人可切換多行，跟隨目前字幕或拖移查看前後文，點「直播」即可回到目前位置。'}
                 </p>
                 <div className="viewer-link">
                   <span>{viewerShareUrl || '尚未載入場次'}</span>
@@ -5584,8 +5610,15 @@ const ControlPage = () => {
               • 觀眾進入檢視端會先套用預設語言，之後仍可自行切換語言與字級
             </div></ControlSection>
 <ControlSection panel="settings" activePanel={activePanel} title="活動管理" defaultOpen>
-  <p>演後座談可由工具開啟；整場活動結束時才停止外部字幕輸出。</p>
-  <button type="button" className="danger-button" onClick={handleEndSession} disabled={sessionMeta?.status === 'ended'}>結束整場活動</button>
+  {activityEnded ? <>
+    <p>活動已結束。所有場次的觀眾與投影連結都已停用，劇本仍可編輯。</p>
+    <p className="input-note">重新開放會顯示目前字幕。建議更新所有場次的 QR Code，並重新分享觀眾與投影連結。沿用連結會讓先前的觀眾也能再次觀看。</p>
+    <button type="button" onClick={() => changePublicAccess('rotate')} disabled={changingAccess}>更新 QR Code 並重新開放</button>
+    <button type="button" className="subtle-button" onClick={() => changePublicAccess('reuse')} disabled={changingAccess}>沿用原連結重新開放</button>
+  </> : <>
+    <p>結束後將停用所有場次的觀眾與投影連結。中場休息請使用「遮蔽外部字幕」。</p>
+    <button type="button" className="danger-button" onClick={() => changePublicAccess('end')} disabled={changingAccess}>結束整場活動</button>
+  </>}
 </ControlSection>
 <ControlSection panel="script" activePanel={activePanel} title="字幕管理" defaultOpen>            <button
               type="button"
@@ -6052,9 +6085,10 @@ const ControlPage = () => {
             <button
               type="button"
               className={`toggle-button ${displayEnabled ? 'active' : ''}`}
+              disabled={activityEnded}
               onClick={handleToggleDisplay}
             >
-              {displayEnabled ? '遮蔽外部字幕' : '重新顯示字幕'}
+              {activityEnded ? '活動已結束' : displayEnabled ? '遮蔽外部字幕' : '重新顯示字幕'}
             </button>
             <button
               type="button"

@@ -123,7 +123,7 @@ function Timeline({line, currentIndex, cueWindow, viewerToken, languageId, roleC
     setLoadError('')
     try {
       const query = new URLSearchParams({start: String(start), cellId: window.cellId})
-      const response = await fetch(`/api/viewer/${encodeURIComponent(viewerToken)}/cues?${query}`, {signal: controller.signal})
+      const response = await fetch(`/api/viewer/${encodeURIComponent(viewerToken)}/cues?${query}`, {signal: controller.signal, cache: 'no-store'})
       if (!response.ok) throw new Error('無法載入更多字幕')
       const page = await response.json()
       if (controller.signal.aborted) return

@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import PublicDisplayAccess from '../components/PublicDisplayAccess'
+import {watchPublicAccess} from '../lib/public-access'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useLocation, useParams } from 'react-router-dom'
 import { io } from 'socket.io-client'
 import CaptionSurface from '../components/CaptionSurface'
@@ -22,12 +24,11 @@ const PUBLIC_RECOVERY_RETRY_DELAY_MS = 1200
 const ProjectorPage = () => {
   const { projectorToken } = useParams()
   const location = useLocation()
-  const query = useMemo(
-    () => new URLSearchParams(location.search),
-    [location.search],
-  )
-  const resolvedProjectorToken = projectorToken || query.get('projector') || ''
+  const resolvedProjectorToken = projectorToken || new URLSearchParams(location.search).get('projector') || ''
+  return <PublicDisplayAccess key={resolvedProjectorToken} token={resolvedProjectorToken} display={ProjectorDisplay} projector />
+}
 
+const ProjectorDisplay = ({token: resolvedProjectorToken, onExpired, onTimeout}) => {
   const [line, setLine] = useState(null)
   const [liveEntries, setLiveEntries] = useState([])
   const [liveLines, setLiveLines] = useState([])
@@ -42,7 +43,6 @@ const ProjectorPage = () => {
   const [projectorLanguageMode, setProjectorLanguageMode] = useState('single')
   const [layout, setLayout] = useState(DEFAULT_PROJECTOR_LAYOUT)
   const [roleColorEnabled, setRoleColorEnabled] = useState(true)
-  const [, setFatalError] = useState('')
   const [, setConnectionIssue] = useState('')
   const [hasLoadedState, setHasLoadedState] = useState(false)
   const [isFullscreen, setIsFullscreen] = useState(false)
@@ -157,94 +157,14 @@ const ProjectorPage = () => {
       hasLoadedStateRef.current = true
       setHasLoadedState(true)
       setConnectionIssue('')
-      setFatalError('')
       observeAutoFollowDisplay(payload)
     },
     [applyProjectorLayoutPayload, observeAutoFollowDisplay],
   )
 
-  const classifyPublicFailure = useCallback((response, data, fallbackMessage) => {
-    const reason =
-      typeof data?.reason === 'string' && data.reason.trim().length > 0
-        ? data.reason.trim()
-        : ''
-    const message =
-      data?.error || data?.message || fallbackMessage || '無法載入投影字幕'
-    const isTerminalReason = reason === 'ended' || reason === 'deleted'
-    const fatal =
-      isTerminalReason ||
-      (response?.status === 410 && !hasLoadedStateRef.current)
-
-    return { fatal, message, reason }
-  }, [])
-
-  useEffect(() => {
-    if (!resolvedProjectorToken) {
-      setFatalError('缺少投影端連結')
-      return
-    }
-
-    let cancelled = false
-    const fetchProjectorState = async () => {
-      try {
-        const response = await fetch(`/api/projector/${resolvedProjectorToken}`)
-        const data = await response.json().catch(() => ({}))
-        if (!response.ok) {
-          const failure = classifyPublicFailure(
-            response,
-            data,
-            '無法載入投影字幕',
-          )
-          if (cancelled) return
-          reportProjectorStatus({
-            level: failure.fatal ? 'error' : 'warning',
-            code: failure.reason || 'fetch_failed',
-            message: failure.message,
-          })
-          if (failure.fatal) {
-            setFatalError(failure.message)
-          } else {
-            setConnectionIssue(failure.message)
-          }
-          return
-        }
-        if (!cancelled) {
-          applyProjectorDisplayPayload(data)
-          markProjectorRecovered()
-        }
-      } catch (fetchError) {
-        if (!cancelled) {
-          reportProjectorStatus({
-            level: 'warning',
-            code: 'fetch_failed',
-            message: fetchError.message || '無法載入投影字幕',
-          })
-          setConnectionIssue(fetchError.message || '無法載入投影字幕')
-        }
-      }
-    }
-
-    void fetchProjectorState()
-    const intervalId = window.setInterval(() => {
-      void fetchProjectorState()
-    }, PUBLIC_STATE_REFRESH_INTERVAL_MS)
-    return () => {
-      cancelled = true
-      clearRecoveryTimer()
-      window.clearInterval(intervalId)
-    }
-  }, [
-    applyProjectorDisplayPayload,
-    classifyPublicFailure,
-    clearRecoveryTimer,
-    markProjectorRecovered,
-    reportProjectorStatus,
-    resolvedProjectorToken,
-  ])
-
   useEffect(() => {
     if (!resolvedProjectorToken) return
-
+    const controller = new AbortController()
     const socket = io()
     socketRef.current = socket
     const joinProjectorSession = () => {
@@ -256,29 +176,15 @@ const ProjectorPage = () => {
 
     const fetchProjectorState = async () => {
       try {
-        const response = await fetch(`/api/projector/${resolvedProjectorToken}`)
+        const response = await fetch(`/api/projector/${encodeURIComponent(resolvedProjectorToken)}`, {signal: controller.signal, cache: 'no-store'})
         const data = await response.json().catch(() => ({}))
-        if (!response.ok) {
-          const failure = classifyPublicFailure(
-            response,
-            data,
-            '無法載入投影字幕',
-          )
-          reportProjectorStatus({
-            level: failure.fatal ? 'error' : 'warning',
-            code: failure.reason || 'fetch_failed',
-            message: failure.message,
-          })
-          if (failure.fatal) {
-            setFatalError(failure.message)
-          } else {
-            setConnectionIssue(failure.message)
-          }
-          return
-        }
+        if (controller.signal.aborted) return
+        if (response.status === 410) return onExpired(data)
+        if (!response.ok) throw new Error(data?.message || '無法載入投影字幕')
         applyProjectorDisplayPayload(data)
         markProjectorRecovered()
       } catch (error) {
+        if (controller.signal.aborted) return
         reportProjectorStatus({
           level: 'warning',
           code: 'fetch_failed',
@@ -369,31 +275,15 @@ const ProjectorPage = () => {
       applyProjectorLayoutPayload(payload?.layout, payload?.revision)
     })
 
-    socket.on('projector:expired', (payload) => {
-      const reason =
-        typeof payload?.reason === 'string' && payload.reason.trim()
-          ? payload.reason.trim()
-          : ''
-      const message =
-        typeof payload?.message === 'string' && payload.message.trim()
-          ? payload.message.trim()
-          : '本節目已結束'
-      reportProjectorStatus({
-        level: 'error',
-        code: reason || 'expired',
-        message,
-      })
-
-      if (reason === 'ended' || reason === 'deleted' || !hasLoadedStateRef.current) {
-        setFatalError(message)
-        return
-      }
-
-      setConnectionIssue(message)
-      scheduleRecoveryFetch()
-    })
-
+    socket.on('projector:expired', onExpired)
+    const stopWatching = watchPublicAccess(socket, onExpired, onTimeout)
+    void fetchProjectorState()
+    const intervalId = window.setInterval(fetchProjectorState, PUBLIC_STATE_REFRESH_INTERVAL_MS)
     return () => {
+      stopWatching()
+      controller.abort()
+      window.clearInterval(intervalId)
+      socket.removeAllListeners()
       clearRecoveryTimer()
       socket.disconnect()
       if (socketRef.current === socket) {
@@ -403,7 +293,7 @@ const ProjectorPage = () => {
   }, [
     applyProjectorDisplayPayload,
     applyProjectorLayoutPayload,
-    classifyPublicFailure,
+    onExpired, onTimeout,
     clearRecoveryTimer,
     flushQueuedStatusReports,
     markProjectorRecovered,

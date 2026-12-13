@@ -1263,6 +1263,7 @@ function isOriginAllowed(origin) {
 }
 
 function appSecurityHeaders(req, res, next) {
+  if (req.path.startsWith('/api/') || req.path.startsWith('/v/')) res.setHeader('Cache-Control', 'no-store');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'same-origin');
@@ -3846,8 +3847,6 @@ function captureSessionSnapshot(session) {
       projectorSecondaryLanguageId: session.projectorSecondaryLanguageId,
       projectorDisplayMode: session.projectorDisplayMode,
       projectorLanguageMode: session.projectorLanguageMode,
-      status: session.status,
-      endedAt: session.endedAt || null,
     }),
   );
 }
@@ -3868,7 +3867,11 @@ function restoreSessionSnapshot(session, snapshot) {
     ? snapshot.languages
     : session.languages;
   session.roles = Array.isArray(snapshot.roles) ? snapshot.roles : session.roles;
-  session.cells = Array.isArray(snapshot.cells) ? snapshot.cells : session.cells;
+  // Undo must never restore revoked QR codes or reopen an event.
+  if (Array.isArray(snapshot.cells)) {
+    const tokens = new Map(session.cells.map(cell => [cell.id, cell.viewerToken]));
+    session.cells = snapshot.cells.map(cell => ({...cell, viewerToken: tokens.get(cell.id) || createOpaqueToken(18)}));
+  }
   // Older snapshots stored subtitles in cells; current sessions share one timeline.
   const selectedSnapshotCell = session.cells.find((cell) => cell.id === snapshot.selectedCellId);
   session.sharedLines = Array.isArray(snapshot.sharedLines)
@@ -3902,11 +3905,6 @@ function restoreSessionSnapshot(session, snapshot) {
   session.projectorLanguageMode = normalizeProjectorLanguageMode(
     snapshot.projectorLanguageMode || session.projectorLanguageMode,
   );
-  session.status = snapshot.status === 'ended' ? 'ended' : 'active';
-  session.endedAt =
-    Number.isFinite(snapshot.endedAt) && snapshot.endedAt > 0
-      ? snapshot.endedAt
-      : null;
   ensureSessionStructure(session);
 }
 
@@ -3975,7 +3973,7 @@ function ensureSessionStructure(session) {
     Number.isFinite(session.endedAt) && session.endedAt > 0
       ? session.endedAt
       : null;
-  session.displayEnabled = session.displayEnabled !== false;
+  session.displayEnabled = session.status === 'active' && session.displayEnabled !== false;
   session.roleColorEnabled = session.roleColorEnabled !== false;
   session.stageDirectionsAsDialogue = session.stageDirectionsAsDialogue === true;
   session.silenceTimeout = normalizeSilenceTimeout(session.silenceTimeout);
@@ -4334,10 +4332,15 @@ function validateImportedSessionConflict(session) {
 function regenerateImportedSessionIdentity(session) {
   if (!session || typeof session !== 'object') return session;
   session.id = generateId('session');
+  rotatePublicLinks(session);
+  return ensureSessionStructure(session);
+}
+
+function rotatePublicLinks(session) {
+  for (const cell of session.cells) cell.viewerToken = createOpaqueToken(18);
   session.viewerToken = createOpaqueToken(18);
   session.viewerAlias = '';
   session.projectorToken = createOpaqueToken(18);
-  return ensureSessionStructure(session);
 }
 
 function hydrateApplicationStore(persistedStore) {
@@ -8424,7 +8427,7 @@ function getViewerPayloadBase(session, viewerCellId = null, options = {}) {
     musicText,
     transcription,
   } = getSessionDisplayState(session);
-  const includeLines = !options.followOnly && options.includeLines !== false;
+  const includeLines = normalized.status === 'active' && !options.followOnly && options.includeLines !== false;
   const sourceLines = ensureSessionLines(normalized);
   const publicLines = includeLines
     ? sourceLines.map(line => toDisplayLine(normalized, line))
@@ -8858,7 +8861,7 @@ function clearScheduledCurrentIndexPersist(sessionId) {
   currentIndexPersistTimers.delete(sessionId);
 }
 
-function persistSession(session) {
+function persistSession(session, options) {
   if (!session) return;
   if (session.recordings?.length) {
     refreshMappings(session);
@@ -8867,7 +8870,7 @@ function persistSession(session) {
   autoFollowHistory.sync(session);
   clearScheduledCurrentIndexPersist(session.id);
   storeSessionInMemory(session);
-  persistApplicationStore();
+  return persistApplicationStore(options);
 }
 
 function persistSessionCurrentIndexSoon(session) {
@@ -9033,7 +9036,7 @@ function getLiveTranscriptionPatchPayload(sessionId, stream) {
 
 function broadcastLiveTranscriptionState(sessionId, stream) {
   const session = getSessionRecord(sessionId);
-  if (!session || (getCaptionMode(session) !== 'live' && !holdingCaption(session))) return;
+  if (!session || session.status === 'ended' || (getCaptionMode(session) !== 'live' && !holdingCaption(session))) return;
   const payload = getLiveTranscriptionPatchPayload(sessionId, stream);
   if (!payload) return;
   broadcastControlOutput(session);
@@ -9109,7 +9112,7 @@ function getLiveTranslationPatchPayload(sessionId, stream, languageCode) {
 
 function broadcastLiveTranslationState(sessionId, stream, languageCode) {
   const session = getSessionRecord(sessionId);
-  if (!session || (getCaptionMode(session) !== 'live' && !holdingCaption(session))) return;
+  if (!session || session.status === 'ended' || (getCaptionMode(session) !== 'live' && !holdingCaption(session))) return;
   if (!LIVE_TRANSLATION_LANGUAGE_CODES.has(languageCode)) return;
   if (!isLiveTranslationLanguageAllowed(sessionId, languageCode)) return;
   const payload = getLiveTranslationPatchPayload(
@@ -9140,6 +9143,7 @@ function broadcastViewerState(sessionId) {
   if (!session) return;
   const revision = bumpViewerStateRevision(sessionId);
   broadcastControlOutput(session);
+  if (session.status === 'ended') return;
 
   session.cells.forEach((cell) => {
     const viewerRoom = `viewer:${sessionId}:${cell.id}`;
@@ -10261,6 +10265,7 @@ function broadcastProjectorState(sessionId) {
   const session = getSession(sessionId);
   if (!session) return;
   broadcastControlOutput(session);
+  if (session.status === 'ended') return;
 
   io.to(`projector:${sessionId}`).emit(
     'projector:update',
@@ -11998,6 +12003,9 @@ app.get('/api/viewer-entry/:viewerAlias', (req, res) => {
   const viewerAlias =
     typeof req.params.viewerAlias === 'string' ? req.params.viewerAlias.trim() : '';
   const session = resolveViewerEntrySession(viewerAlias);
+  if (session?.status === 'ended') {
+    return res.status(410).json(getPublicSessionUnavailablePayload('viewer', {session}));
+  }
   if (!session) {
     return res.status(410).json({
       reason: 'missing',
@@ -12014,9 +12022,10 @@ app.get('/api/viewer-entry/:viewerAlias', (req, res) => {
 });
 
 app.get('/api/viewer/:viewerToken/cues', (req, res) => {
-  res.set('Cache-Control', 'no-store');
   const target = getViewerTargetByToken(req.params.viewerToken);
-  if (!target) return res.status(410).json(getPublicSessionUnavailablePayload('viewer', {session: null, token: req.params.viewerToken}));
+  if (!target || target.session.status === 'ended') {
+    return res.status(410).json(getPublicSessionUnavailablePayload('viewer', {session: target?.session, token: req.params.viewerToken}));
+  }
   const {session, cell} = target;
   if ((cell && cell.id !== session.selectedCellId) || req.query.cellId !== session.selectedCellId ||
     !session.displayEnabled || getCaptionMode(session) === 'live' || holdingCaption(session)) {
@@ -12034,10 +12043,8 @@ app.get('/api/viewer/:viewerToken', (req, res) => {
   const viewerToken =
     typeof req.params.viewerToken === 'string' ? req.params.viewerToken.trim() : '';
   const target = getViewerTargetByToken(viewerToken);
-  if (!target) {
-    return res
-      .status(410)
-      .json(getPublicSessionUnavailablePayload('viewer', { session: null, token: viewerToken }));
+  if (!target || target.session.status === 'ended') {
+    return res.status(410).json(getPublicSessionUnavailablePayload('viewer', {session: target?.session, token: viewerToken}));
   }
   res.json(
     getViewerPayload(target.session, target.cell?.id, {
@@ -12053,7 +12060,7 @@ app.get('/api/projector/:projectorToken', (req, res) => {
       ? req.params.projectorToken.trim()
       : '';
   const session = getSessionByProjectorToken(projectorToken);
-  if (!session) {
+  if (!session || session.status === 'ended') {
     return res.status(410).json(
       getPublicSessionUnavailablePayload('projector', {
         session,
@@ -12099,23 +12106,76 @@ app.put('/api/session/:sessionId/viewer-alias', requireAuth, (req, res) => {
   res.json(getControlPayload(session));
 });
 
-app.post('/api/session/:sessionId/end', requireAuth, (req, res) => {
+function revokePublicAccess(session) {
+  clearLatestRoomStateKeyframesForSession(session.id);
+  const viewerExpiry = getPublicSessionUnavailablePayload('viewer', {session});
+  const projectorExpiry = getPublicSessionUnavailablePayload('projector', {session});
+  // Detach even if a suspended client never processes the notification.
+  for (const socket of io.sockets.sockets.values()) {
+    const data = socket.data;
+    if (data.viewerSessionId === session.id) {
+      socket.leave(data.viewerRoom);
+      if (data.liveTranslationLanguage) socket.leave(getLiveTranslationRoom(session.id, data.liveTranslationLanguage));
+      delete data.viewerRoom;
+      delete data.viewerSessionId;
+      delete data.viewerCellId;
+      delete data.liveTranslationLanguage;
+      socket.emit('viewer:expired', viewerExpiry);
+    }
+    if (data.projectorSessionId === session.id) {
+      socket.leave(`projector:${session.id}`);
+      delete data.projectorSessionId;
+      socket.emit('projector:expired', projectorExpiry);
+    }
+  }
+  clearProjectorPresence(session.id);
+  projectorConnections.delete(session.id);
+}
+
+app.post('/api/session/:sessionId/end', requireAuth, async (req, res) => {
   const session = getOwnedSessionFromRequest(req, res);
   if (!session) return;
-
   session.status = 'ended';
-  session.endedAt = Date.now();
-  void autoFollowHistory.end(session.id, 'activity_ended');
+  session.endedAt ||= Date.now();
   session.displayEnabled = false;
-  persistSession(session);
+  revokePublicAccess(session);
+  void autoFollowHistory.end(session.id, 'activity_ended');
+  stopTranscriptionStream(session.id, {keepText: false, reason: 'session ended'});
+  broadcastControlState(session.id);
+  try {
+    await persistSession(session, {throwOnError: true});
+  } catch (error) {
+    console.error('Failed to persist activity end:', error);
+    return res.status(503).json({error: '已停止觀看，但未能儲存結束狀態。請重試，避免重啟後恢復觀看。'});
+  }
+  res.json(getControlPayload(session));
+});
 
-  stopTranscriptionStream(session.id, {
-    keepText: false,
-    reason: 'session ended',
-  });
+app.post('/api/session/:sessionId/reopen', requireAuth, async (req, res) => {
+  const session = getOwnedSessionFromRequest(req, res);
+  if (!session) return;
+  if (session.status !== 'ended') return res.status(409).json({error: '活動已開放'});
+  if (!['rotate', 'reuse'].includes(req.body?.links)) {
+    return res.status(400).json({error: '請選擇更新或沿用連結'});
+  }
+  if (req.body.links === 'rotate') rotatePublicLinks(session);
+  session.status = 'active';
+  session.endedAt = null;
+  session.displayEnabled = true;
+  getSelectedCell(session).displayEnabled = true;
+  try {
+    await persistSession(session, {throwOnError: true});
+  } catch (error) {
+    console.error('Failed to persist activity reopening:', error);
+    session.status = 'ended';
+    session.endedAt = Date.now();
+    session.displayEnabled = false;
+    revokePublicAccess(session);
+    broadcastControlState(session.id);
+    return res.status(503).json({error: '未能儲存，活動已關閉，請重試。'});
+  }
   broadcastControlState(session.id);
   broadcastViewerState(session.id);
-
   res.json(getControlPayload(session));
 });
 
@@ -12729,6 +12789,7 @@ app.post('/api/session/:sessionId/current', requireAuth, (req, res) => {
 app.post('/api/session/:sessionId/display', requireAuth, (req, res) => {
   const session = getOwnedSessionFromRequest(req, res);
   if (!session) return;
+  if (session.status === 'ended') return res.status(409).json({error: '請先重新開放活動'});
   session.displayEnabled = Boolean(req.body?.displayEnabled);
   const selectedCell = getSelectedCell(session);
   if (selectedCell) selectedCell.displayEnabled = session.displayEnabled;
@@ -13737,8 +13798,8 @@ io.on('connection', (socket) => {
   socket.on('join', ({ sessionId, role, viewerToken, projectorToken, followOnly = false, controlPositionPatches = false } = {}) => {
     if (role === 'viewer' || role === 'prompter') {
       const viewerTarget = viewerToken ? getViewerTargetByToken(viewerToken) : null;
-      const viewerSession = viewerTarget?.session || getSession(sessionId);
-      if (!viewerSession) {
+      const viewerSession = viewerTarget?.session;
+      if (!viewerSession || viewerSession.status === 'ended') {
         socket.emit(
           'viewer:expired',
           getPublicSessionUnavailablePayload('viewer', {
@@ -13811,10 +13872,8 @@ io.on('connection', (socket) => {
     }
 
     if (role === 'projector') {
-      const projectorSession = projectorToken
-        ? getSessionByProjectorToken(projectorToken)
-        : getSession(sessionId);
-      if (!projectorSession) {
+      const projectorSession = getSessionByProjectorToken(projectorToken);
+      if (!projectorSession || projectorSession.status === 'ended') {
         socket.emit(
           'projector:expired',
           getPublicSessionUnavailablePayload('projector', {
@@ -13823,6 +13882,11 @@ io.on('connection', (socket) => {
           }),
         );
         return;
+      }
+      const previous = socket.data.projectorSessionId;
+      if (previous && previous !== projectorSession.id) {
+        socket.leave(`projector:${previous}`);
+        removeProjectorConnection(previous, socket.id);
       }
       socket.join(`projector:${projectorSession.id}`);
       socket.data.publicRole = 'projector';
@@ -13857,6 +13921,14 @@ io.on('connection', (socket) => {
     broadcastControlState(session.id);
   });
 
+  // Confirm access without normalizing or transferring the script.
+  socket.on('public:check', (reply) => {
+    if (typeof reply !== 'function') return;
+    const {publicRole, projectorSessionId, viewerSessionId} = socket.data;
+    const session = getSessionRecord(publicRole === 'projector' ? projectorSessionId : viewerSessionId);
+    reply({active: session?.status === 'active'});
+  });
+
   socket.on('auto-follow:displayed', ({ decisionId } = {}) => {
     const role = socket.data.publicRole;
     const sessionId = role === 'projector' ? socket.data.projectorSessionId : socket.data.viewerSessionId;
@@ -13877,6 +13949,7 @@ io.on('connection', (socket) => {
           language.code.toLowerCase() === requestedLanguageCode.toLowerCase(),
       )?.code || '';
     const liveSession = getSession(sessionId);
+    if (!liveSession || liveSession.status === 'ended') return;
     const currentSourceLanguage = normalizeTranscriptionSourceLanguage(
       transcriptionStreams.get(sessionId)?.language ||
         liveSession?.transcriptionLanguage,
@@ -14008,6 +14081,10 @@ io.on('connection', (socket) => {
         return;
       }
 
+      if (session.status === 'ended') {
+        acknowledge({ok: false, reason: '請先重新開放活動'});
+        return;
+      }
       const selectedProvider = normalizeTranscriptionProvider(provider);
       const mixedRecognition = autoFollow === true && session.mixedRecognition.enabled;
       if (mixedRecognition && selectedProvider !== 'deepgram') {
@@ -14801,6 +14878,7 @@ io.on('connection', (socket) => {
     const session = getOwnedSocketSession(sessionId);
     if (!session) return;
 
+    if (session.status === 'ended') return;
     session.displayEnabled = Boolean(displayEnabled);
     const selectedCell = getSelectedCell(session);
     if (selectedCell) selectedCell.displayEnabled = session.displayEnabled;
@@ -15927,6 +16005,7 @@ app.get('/v/:viewerAlias', (req, res) => {
   const viewerAlias =
     typeof req.params.viewerAlias === 'string' ? req.params.viewerAlias.trim() : '';
   const session = resolveViewerEntrySession(viewerAlias);
+  if (session?.status === 'ended') return res.status(410).send('本場演出已結束，感謝您的觀賞。');
   const redirectTarget = session
     ? getViewerEntryRedirectPath(session)
     : viewerAlias

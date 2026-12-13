@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import PublicDisplayAccess from '../components/PublicDisplayAccess'
+import {watchPublicAccess} from '../lib/public-access'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useLocation, useNavigate, useParams } from 'react-router-dom'
 import FollowPrompter from '../components/FollowPrompter'
 import CaptionSurface from '../components/CaptionSurface'
@@ -38,15 +40,15 @@ const getInitialViewerFontPercent = (key = VIEWER_FONT_STORAGE_KEY) => {
 const ViewerPage = () => {
   const { viewerToken } = useParams()
   const location = useLocation()
+  const resolvedViewerToken = viewerToken || new URLSearchParams(location.search).get('viewer') || ''
+  return <PublicDisplayAccess key={resolvedViewerToken} token={resolvedViewerToken} display={ViewerDisplay} />
+}
+
+const ViewerDisplay = ({token: resolvedViewerToken, onExpired, onTimeout}) => {
+  const location = useLocation()
   const navigate = useNavigate()
   const mode = publicViewMode(location.search)
   const isPrompter = mode === 'prompter'
-  const query = useMemo(
-    () => new URLSearchParams(location.search),
-    [location.search],
-  )
-  const resolvedViewerToken = viewerToken || query.get('viewer') || ''
-
   const [line, setLine] = useState(null)
   const [liveEntries, setLiveEntries] = useState([])
   const [liveLines, setLiveLines] = useState([])
@@ -186,7 +188,7 @@ const ViewerPage = () => {
     const isTerminalReason = reason === 'ended' || reason === 'deleted'
     const fatal =
       isTerminalReason ||
-      (response?.status === 410 && !hasLoadedStateRef.current)
+      response?.status === 410
 
     return { fatal, message, reason }
   }, [])
@@ -203,6 +205,7 @@ const ViewerPage = () => {
     setCueWindow(null)
     liveTranscriptionPatchRef.current = { streamId: '', revision: 0 }
     liveTranslationPatchRef.current = { streamId: '', revision: 0 }
+    const controller = new AbortController()
     let active = true
     const socket = io()
     socketRef.current = socket
@@ -226,13 +229,14 @@ const ViewerPage = () => {
       try {
         const response = await fetch(
           `/api/viewer/${encodeURIComponent(resolvedViewerToken)}${requestedMode === 'prompter' ? '?followOnly=1' : ''}`,
+          {signal: controller.signal, cache: 'no-store'},
         )
         const data = await response.json().catch(() => ({}))
         if (!stillCurrent()) return
         if (!response.ok) {
           const failure = classifyPublicFailure(response, data, '無法載入字幕')
           if (failure.fatal) {
-            setFatalError(failure.message)
+            onExpired(failure)
           } else {
             setConnectionIssue(failure.message)
           }
@@ -342,24 +346,8 @@ const ViewerPage = () => {
       setTranscriptionIsFinal(patch.transcriptionIsFinal)
     })
 
-    socket.on('viewer:expired', (payload) => {
-      const reason =
-        typeof payload?.reason === 'string' && payload.reason.trim()
-          ? payload.reason.trim()
-          : ''
-      const message =
-        typeof payload?.message === 'string' && payload.message.trim()
-          ? payload.message.trim()
-          : '本節目已結束'
-
-      if (reason === 'ended' || reason === 'deleted' || !hasLoadedStateRef.current) {
-        setFatalError(message)
-        return
-      }
-
-      setConnectionIssue(message)
-      scheduleRecoveryFetch()
-    })
+    socket.on('viewer:expired', onExpired)
+    const stopWatching = watchPublicAccess(socket, onExpired, onTimeout)
 
     const recoverConnection = () => {
       if (document.visibilityState === 'hidden') return
@@ -370,20 +358,16 @@ const ViewerPage = () => {
       socket.connect()
       scheduleRecoveryFetch()
     }
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') recoverConnection()
-    }
     window.addEventListener('online', recoverConnection)
-    window.addEventListener('pageshow', recoverConnection)
-    document.addEventListener('visibilitychange', handleVisibilityChange)
 
     return () => {
       active = false
+      stopWatching()
+      controller.abort()
+      socket.removeAllListeners()
       rejoinRef.current = null
       clearRecoveryTimer()
       window.removeEventListener('online', recoverConnection)
-      window.removeEventListener('pageshow', recoverConnection)
-      document.removeEventListener('visibilitychange', handleVisibilityChange)
       socketRef.current = null
       socket.disconnect()
     }
@@ -391,7 +375,7 @@ const ViewerPage = () => {
     applyViewerPayload,
     classifyPublicFailure,
     clearRecoveryTimer,
-    resolvedViewerToken,
+    resolvedViewerToken, onExpired, onTimeout,
   ])
 
   useEffect(() => {

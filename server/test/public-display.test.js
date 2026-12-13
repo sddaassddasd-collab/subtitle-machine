@@ -20,6 +20,9 @@ function fixture() {
   loaded._compile(fs.readFileSync(filename, 'utf8').replace(/startServer\(\);\s*$/, `
     module.exports = () => {
       const session = createSessionRecord('public-display-owner');
+      users.set(session.ownerUserId,{id:session.ownerUserId,role:USER_ROLES.OPERATOR});
+      const tokenHash=hashToken('display-test');
+      authSessions.set(tokenHash,{tokenHash,userId:session.ownerUserId,expiresAt:Date.now()+60000});
       session.cells[0].lines = Array.from({length:1000}, (_,i) => createLineRecord({id:'cue-'+i,text:'台詞'+i,
         role:'說書人', music:i===5, musicText:'演奏開始', type:i===4?'direction':'dialogue', translations:{en:'Line '+i}}));
       session.languages.push({id:'en',name:'English',code:'en'});
@@ -33,13 +36,16 @@ function fixture() {
       handleAutoFollowDisplayAck=(...args)=>acknowledgements.push(args);
       function connect(id='public-socket') {
         const handlers=new Map(), events=[];
-        const socket={id,data:{},handshake:{headers:{}},on:(name,handler)=>handlers.set(name,handler),emit:(name,payload)=>events.push({name,payload}),
+        const socket={id,data:{},client:{writeToEngine(){}},handshake:{headers:{}},on:(name,handler)=>handlers.set(name,handler),emit:(name,payload)=>events.push({name,payload}),
           join(room){let members=io.sockets.adapter.rooms.get(room);if(!members)io.sockets.adapter.rooms.set(room,members=new Set());members.add(id);},
           leave(room){io.sockets.adapter.rooms.get(room)?.delete(id);}};
         io.sockets.sockets.set(id,socket);io.listeners('connection')[0](socket);
         return {socket,events,send:(name,payload)=>handlers.get(name)(payload)};
       }
       return {app,session,other,connect,broadcasts,acknowledgements,
+        cookie:AUTH_COOKIE_NAME+'=display-test',snapshot:()=>pushSessionHistory(session),
+        stored:()=>ensureSessionStructure(serializeSessionForStorage(session)),
+        hasRoom:(room,id)=>io.sockets.adapter.rooms.get(room)?.has(id) || false,
         payload:(cellId,options)=>getViewerPayload(session,cellId,options),
         broadcast:()=>broadcastViewerState(session.id),
         live:stream=>{transcriptionStreams.set(session.id,stream);return broadcastLiveTranscriptionState(session.id,stream);},
@@ -48,15 +54,17 @@ function fixture() {
   `),filename);
   return loaded.exports();
 }
-async function request(app,route) {
-  const req=Readable.from([]);
-  Object.assign(req,{method:'GET',url:route,originalUrl:route,headers:{},httpVersion:'1.0',httpVersionMajor:1,httpVersionMinor:0});
+async function request(app,route,{cookie='',body}={}) {
+  const bytesIn=body ? Buffer.from(JSON.stringify(body)) : null;
+  const req=Readable.from(bytesIn ? [bytesIn] : []);
+  const headers={cookie,'content-type':'application/json','content-length':String(bytesIn?.length || 0)};
+  Object.assign(req,{method:body?'POST':'GET',url:route,originalUrl:route,headers,httpVersion:'1.0',httpVersionMajor:1,httpVersionMinor:0});
   const chunks=[],socket=new Duplex({read(){},write(chunk,_encoding,done){chunks.push(Buffer.from(chunk));done();}});
   socket.remoteAddress='127.0.0.1';req.socket=socket;req.connection=socket;
   const res=new http.ServerResponse(req);res.assignSocket(socket);
   const done=new Promise((resolve,reject)=>{res.on('finish',resolve);res.on('error',reject);});
   app.handle(req,res);await done;
-  const bytes=Buffer.concat(chunks);return {status:res.statusCode,payload:JSON.parse(bytes.subarray(bytes.indexOf('\r\n\r\n')+4).toString())};
+  const bytes=Buffer.concat(chunks);return {status:res.statusCode,cache:res.getHeader('cache-control'),payload:JSON.parse(bytes.subarray(bytes.indexOf('\r\n\r\n')+4).toString())};
 }
 
 test('public HTTP prompter uses the scene token, exposes bounded context and shares music with viewer',async t=>{
@@ -152,4 +160,85 @@ test('public browsing reads bounded cue pages from the active visible scene only
   f.session.captionMode = 'script';
   f.session.selectedCellId = f.other.id;
   assert.equal((await request(f.app, url + query(0))).status, 409);
+});
+
+test('ending stops every public channel, preserves content and prevents undo or reconnect from restoring access',async t=>{
+  const f=fixture(); t.after(()=>f.dispose());
+  const {session,cookie}=f;
+  const root='/api/session/'+session.id;
+  const post=(path,body={})=>request(f.app,root+path,{cookie,body});
+  session.viewerAlias='show-night';
+  const cell=session.cells[0], url='/api/viewer/'+cell.viewerToken;
+  const clients=['viewer','prompter','legacy','waiting','projector'].map(name=>{
+    const c=f.connect(name);
+    const role=name==='projector'?'projector':name==='viewer'?'viewer':'prompter';
+    const join=()=>c.send('join',{role,viewerToken:name==='waiting'?f.other.viewerToken:cell.viewerToken,
+      projectorToken:session.projectorToken,followOnly:name==='prompter'});
+    join();
+    c.send('public:check',reply=>assert.equal(reply.active,true));
+    return {...c,join,room:c.socket.data.viewerRoom || 'projector:'+session.id};
+  });
+  clients[0].send('viewer:live-language',{languageCode:'en'});
+  const translationRoom='viewer-live:'+session.id+':en';
+  assert.ok(f.hasRoom(translationRoom,'viewer'));
+  assert.equal((await request(f.app,url)).cache,'no-store');
+  assert.equal((await request(f.app,root+'/end',{body:{}})).status,401);
+  f.snapshot();
+  assert.equal((await post('/end')).status,200);
+  assert.equal(session.status,'ended');
+  assert.equal(f.stored().status,'ended');
+  assert.equal(f.stored().lines[5].text,'台詞5');
+  assert.equal(f.hasRoom(translationRoom,'viewer'),false);
+  for(const c of clients) {
+    assert.equal(c.events.at(-1).payload.reason,'ended');
+    assert.equal(f.hasRoom(c.room,c.socket.id),false);
+    c.send('public:check',reply=>assert.equal(reply.active,false));
+    c.join();
+    assert.equal(c.events.at(-1).payload.reason,'ended');
+    assert.equal(c.events.at(-1).payload.lines,undefined);
+  }
+  assert.equal((await post('/display',{displayEnabled:true})).status,409);
+  assert.equal((await post('/undo')).status,200);
+  assert.equal(session.status,'ended');
+  assert.equal(session.displayEnabled,false);
+  for(const route of [url,url+'?includeLines=1',url+'?followOnly=1',url+'/cues?cellId='+cell.id+'&start=0',
+    '/api/viewer/'+f.other.viewerToken,'/api/viewer/'+session.viewerToken,
+    '/api/viewer-entry/show-night','/api/projector/'+session.projectorToken]) {
+    const result=await request(f.app,route);
+    assert.equal(result.status,410,route);
+    assert.equal(result.cache,'no-store');
+    assert.equal(result.payload.reason,'ended');
+    assert.doesNotMatch(JSON.stringify(result.payload),/台詞/);
+  }
+  assert.equal((await post('/reopen')).status,400);
+  assert.equal((await post('/reopen',{links:'reuse'})).status,200);
+  assert.equal((await request(f.app,url)).payload.line.text,'台詞5');
+  assert.equal((await request(f.app,'/api/viewer-entry/show-night')).status,200);
+  assert.equal((await post('/reopen',{links:'rotate'})).status,409);
+});
+
+test('rotation invalidates every public link even after undo and requires valid tokens for new subscriptions',async t=>{
+  const f=fixture(); t.after(()=>f.dispose());
+  const {session,cookie}=f;
+  const post=(path,body={})=>request(f.app,'/api/session/'+session.id+path,{cookie,body});
+  session.viewerAlias='show-night';
+  const old=[session.viewerToken,...session.cells.map(c=>c.viewerToken)];
+  const projectorToken=session.projectorToken;
+  f.snapshot();
+  assert.equal((await post('/end')).status,200);
+  assert.equal((await post('/reopen',{links:'rotate'})).status,200);
+  const newToken=session.cells[0].viewerToken;
+  assert.equal((await post('/undo')).status,200);
+  assert.equal(f.stored().cells[0].viewerToken,newToken);
+  for(const token of old) assert.equal((await request(f.app,'/api/viewer/'+token)).status,410);
+  assert.equal((await request(f.app,'/api/projector/'+projectorToken)).status,410);
+  assert.equal((await request(f.app,'/api/viewer-entry/show-night')).status,410);
+  assert.equal((await request(f.app,'/api/viewer/'+newToken)).status,200);
+  const c=f.connect();
+  for(const role of ['viewer','prompter','projector']) {
+    c.send('join',{role,sessionId:session.id});
+    assert.match(c.events.at(-1).name,/:expired$/);
+    c.send('join',{role,sessionId:session.id,viewerToken:old[1],projectorToken});
+    assert.match(c.events.at(-1).name,/:expired$/);
+  }
 });
