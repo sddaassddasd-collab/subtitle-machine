@@ -299,3 +299,103 @@ test('color changes require ownership, an existing role and a valid hex code or 
   const restored = await request(f.app, '/api/session/import', {cookie: f.cookie, body: backup.payload});
   assert.deepEqual(restored.payload.session.roleColors, {});
 });
+
+test('ending one scene only expires its audience, including legacy and translation subscriptions', async t => {
+  const f = fixture(); t.after(() => f.dispose());
+  const {session, cookie} = f;
+  const [first, second] = session.cells;
+  session.viewerAlias = 'tonight';
+  const root = '/api/session/' + session.id;
+  const post = (path, body = {}) => request(f.app, root + path, {cookie, body});
+  const firstPath = '/cells/' + first.id;
+  const firstUrl = '/api/viewer/' + first.viewerToken;
+  const secondUrl = '/api/viewer/' + second.viewerToken;
+  const subscribe = (id, options) => {
+    const c = f.connect(id);
+    c.join = () => c.send('join', options);
+    c.join();
+    c.room = c.socket.data.viewerRoom;
+    return c;
+  };
+  const audience = [
+    subscribe('single', {role: 'viewer', viewerToken: first.viewerToken}),
+    subscribe('follow', {role: 'prompter', followOnly: true, viewerToken: first.viewerToken}),
+    subscribe('legacy', {role: 'prompter', viewerToken: session.viewerToken}),
+  ];
+  audience[1].send('viewer:live-language', {languageCode: 'en'});
+  const next = subscribe('next', {role: 'prompter', viewerToken: second.viewerToken});
+  const projector = subscribe('projector', {role: 'projector', projectorToken: session.projectorToken});
+  assert.equal(next.events.at(-1).payload.source, 'waiting');
+  assert.equal(next.events.at(-1).payload.lines, undefined);
+  assert.equal((await request(f.app, secondUrl + '?includeLines=1')).payload.lines, undefined);
+  assert.equal((await request(f.app, root + firstPath + '/end', {body: {}})).status, 401);
+  assert.equal((await post('/cells/missing/end')).status, 404);
+  f.snapshot();
+  const end = await post(firstPath + '/end');
+  assert.equal(end.status, 200);
+  assert.equal(end.payload.session.status, 'active');
+  assert.ok(end.payload.session.cells[0].endedAt > 0);
+  assert.equal(end.payload.session.cells[1].endedAt, null);
+  assert.equal(end.payload.session.selectedCellId, first.id);
+  assert.equal(end.payload.currentIndex, 5);
+  assert.equal(end.payload.output.line.text, '台詞5');
+  assert.equal(f.stored().cells[0].endedAt, end.payload.session.cells[0].endedAt);
+  assert.equal(f.stored().legacyViewerCellId, first.id);
+  assert.equal(f.hasRoom('viewer-live:' + session.id + ':en', 'follow'), false);
+  for (const c of audience) {
+    assert.equal(c.events.at(-1).name, 'viewer:expired');
+    assert.equal(c.events.at(-1).payload.reason, 'ended');
+    assert.equal(f.hasRoom(c.room, c.socket.id), false);
+    c.send('public:check', reply => assert.equal(reply.active, false));
+    c.join();
+    assert.equal(c.events.at(-1).payload.reason, 'ended');
+    assert.equal(c.socket.data.viewerSessionId, undefined);
+  }
+  for (const c of [next, projector]) {
+    c.send('public:check', reply => assert.equal(reply.active, true));
+    assert.ok(!c.events.some(e => e.name.endsWith(':expired')));
+  }
+  assert.equal((await request(f.app, '/api/projector/' + session.projectorToken)).status, 200);
+  assert.equal((await post('/undo')).status, 200);
+  assert.equal((await post(firstPath + '/select')).status, 409);
+  for (const suffix of ['', '?includeLines=1', '?followOnly=1', '/cues?cellId=' + first.id + '&start=0']) {
+    const result = await request(f.app, firstUrl + suffix);
+    assert.equal(result.status, 410);
+    assert.equal(result.payload.reason, 'ended');
+    assert.doesNotMatch(JSON.stringify(result.payload), /台詞/);
+  }
+  assert.equal((await post('/cells/' + second.id + '/select')).status, 200);
+  assert.equal((await request(f.app, secondUrl)).payload.line.text, '台詞0');
+  assert.ok(f.broadcasts.some(b => b.room === next.room && b.payload.source === 'script'));
+  assert.equal((await request(f.app, firstUrl)).status, 410);
+  assert.equal((await request(f.app, '/api/viewer/' + session.viewerToken)).status, 410);
+  assert.equal((await request(f.app, '/api/viewer-entry/tonight')).status, 410);
+  assert.equal((await post(firstPath + '/reopen')).status, 200);
+  assert.equal(session.selectedCellId, second.id);
+  assert.equal((await request(f.app, firstUrl)).payload.source, 'waiting');
+  assert.equal((await post(firstPath + '/select')).status, 200);
+  assert.equal((await request(f.app, firstUrl)).payload.line.text, '台詞5');
+  audience[1].join();
+  assert.equal(audience[1].events.at(-1).name, 'prompter:update');
+});
+
+test('ending a waiting scene keeps the current scene live and survives a whole activity restart', async t => {
+  const f = fixture(); t.after(() => f.dispose());
+  const {session, cookie} = f;
+  const [active, waiting] = session.cells;
+  const root = '/api/session/' + session.id;
+  const post = (path, body = {}) => request(f.app, root + path, {cookie, body});
+  const path = '/cells/' + waiting.id;
+  const c = f.connect();
+  c.send('join', {role: 'viewer', viewerToken: active.viewerToken});
+  assert.equal((await post(path + '/end')).status, 200);
+  assert.equal(c.events.at(-1).name, 'viewer:update');
+  assert.equal((await request(f.app, '/api/viewer/' + active.viewerToken)).payload.line.text, '台詞5');
+  assert.equal((await request(f.app, '/api/viewer/' + session.viewerToken)).status, 200);
+  assert.equal((await post('/end')).status, 200);
+  assert.equal((await post(path + '/reopen')).status, 409);
+  assert.equal((await post('/reopen', {links: 'reuse'})).status, 200);
+  assert.equal((await request(f.app, '/api/viewer/' + waiting.viewerToken)).status, 410);
+  assert.equal((await post(path + '/reopen')).status, 200);
+  assert.equal((await request(f.app, '/api/viewer/' + waiting.viewerToken)).payload.source, 'waiting');
+});

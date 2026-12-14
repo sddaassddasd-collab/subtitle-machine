@@ -1151,6 +1151,7 @@ const ControlPage = () => {
   const selectedCellId = sessionMeta?.selectedCellId || cells[0]?.id || ''
   const selectedCell =
     cells.find((cell) => cell.id === selectedCellId) || null
+  const legacyViewerCell = cells.find(cell => cell.id === sessionMeta?.legacyViewerCellId)
   const primaryLanguage = languages[0] || {
     id: 'primary',
     name: '第一語言',
@@ -4378,14 +4379,41 @@ const ControlPage = () => {
   }
 
   const handleSelectCell = async (cellId) => {
-    if (!sessionId || !cellId) return
-    await performSessionMutation(
-      () =>
-        fetch(`/api/session/${sessionId}/cells/${cellId}/select`, {
-          method: 'POST',
-        }),
-      { keepStatus: true },
-    )
+    if (!sessionId || !cellId || changingAccess) return
+    setChangingAccess(true)
+    try {
+      await performSessionMutation(
+        () => fetch(`/api/session/${sessionId}/cells/${encodeURIComponent(cellId)}/select`, {method: 'POST'}),
+        {successMessage: '已切換控制場次'},
+      )
+    } catch {
+      // performSessionMutation displays the server error.
+    } finally {
+      setChangingAccess(false)
+    }
+  }
+
+  const changeCellAccess = async (cell) => {
+    if (!sessionId || activityEnded || changingAccess) return
+    const ending = !cell.endedAt
+    const selected = selectedCellId === cell.id
+    const notice = ending
+      ? `確定結束「${cell.name}」嗎？這場的觀眾會看到結束畫面，原連結與 QR Code 將停用。其他場次、投影和收音不受影響。${
+        selected && !sessionMeta.legacyViewerCellId ? '舊版節目入口會固定在這場，避免觀眾跟到下一場。' : ''}`
+      : `重新開放「${cell.name}」嗎？原連結與 QR Code 將恢復有效。${selected
+        ? '觀眾重新開啟連結後會跟隨目前字幕。' : '觀眾會先看到等待畫面，不會切換目前控制場次。'}`
+    if (!window.confirm(notice)) return
+    setChangingAccess(true)
+    try {
+      await performSessionMutation(
+        () => fetch(`/api/session/${sessionId}/cells/${encodeURIComponent(cell.id)}/${ending ? 'end' : 'reopen'}`, {method: 'POST'}),
+        {successMessage: ending ? `「${cell.name}」已結束，觀眾連結已停用` : `「${cell.name}」已重新開放，請重新開啟原連結`},
+      )
+    } catch {
+      // performSessionMutation displays the server error.
+    } finally {
+      setChangingAccess(false)
+    }
   }
 
   const handleDeleteCell = async (cell) => {
@@ -4458,7 +4486,7 @@ const ControlPage = () => {
       ? '確定要結束整場活動嗎？所有場次的觀眾與投影連結會立即停用，並停止收音。劇本、翻譯、設定與錄音都會保留。'
       : links === 'rotate'
         ? '要更新所有場次的 QR Code 並立即顯示目前字幕嗎？舊觀眾連結、自訂入口和投影連結都會失效，請重新分享。'
-        : '要沿用原連結並立即顯示目前字幕嗎？曾取得任何場次連結或 QR Code 的人都能再次開啟。'
+        : '要沿用原連結並立即顯示目前字幕嗎？先前的觀眾可再次觀看，單獨結束的場次仍會停用。'
     if (!window.confirm(notice)) return
     setChangingAccess(true)
     try {
@@ -4667,8 +4695,10 @@ const ControlPage = () => {
           <button type="button" className="subtle-button" onClick={() => navigate('/')}>字幕機</button>
           <h1>{sessionMeta?.title || '未命名節目'}</h1>
           <label className="workspace-scene">場次
-            <select aria-label="目前控制場次" value={selectedCellId || ''} onChange={event => handleSelectCell(event.target.value)}>
-              {cells.map(cell => <option key={cell.id} value={cell.id}>{cell.name}</option>)}
+            <select aria-label="目前控制場次" disabled={changingAccess} value={selectedCellId || ''} onChange={event => handleSelectCell(event.target.value)}>
+              {cells.map(cell => <option key={cell.id} value={cell.id} disabled={Boolean(cell.endedAt)}>
+                {cell.name}{cell.endedAt ? '（已結束）' : ''}
+              </option>)}
             </select>
           </label>
         </div>
@@ -4729,7 +4759,9 @@ const ControlPage = () => {
               <div className="input-group">
                 <label htmlFor="viewer-alias">目前場次觀眾網址</label>
                 <p className="input-note">
-                  {activityEnded ? '目前所有連結均已停用。請到「設定 → 活動管理」重新開放。' : '每個場次都有固定網址與 QR code，預設開啟單行。持有連結的人可切換多行，跟隨目前字幕或拖移查看前後文，點「直播」即可回到目前位置。'}
+                  {activityEnded ? '目前所有連結均已停用。請到「設定 → 活動管理」重新開放。'
+                    : selectedCell?.endedAt ? '此場次已結束。請到「設定 → 場次、角色與語言」重新開放此場次。'
+                    : '每個場次都有固定網址與 QR code，預設開啟單行。持有連結的人可切換多行，跟隨目前字幕或拖移查看前後文，點「直播」即可回到目前位置。'}
                 </p>
                 <div className="viewer-link">
                   <span>{viewerShareUrl || '尚未載入場次'}</span>
@@ -4760,7 +4792,9 @@ const ControlPage = () => {
                   </button>
                 </div>
                 <p className="input-note">
-                  此節目入口保留供舊連結使用；新觀眾請使用上方目前場次的固定網址。
+                  {sessionMeta?.legacyViewerCellId
+                    ? legacyViewerCell ? `舊版節目入口已固定在「${legacyViewerCell.name}」。其他場次請分享各自的網址。` : '舊版節目入口的場次已刪除，請改用場次網址。'
+                    : '此節目入口保留供舊連結使用，新觀眾請使用上方目前場次的固定網址。'}
                 </p>
                 <div className="viewer-link viewer-link-secondary">
                   <span>{prompterUrl || '尚未載入節目'}</span>
@@ -4804,23 +4838,39 @@ const ControlPage = () => {
                   新增場次
                 </button>
               </div>
+              <span className="input-note">
+                {activityEnded ? '整場活動已結束。請先到「活動管理」重新開放整場活動。'
+                  : '結束單一場次只會停用該場的觀眾連結。投影和收音會繼續，下一場請手動啟用。'}
+              </span>
               <div className="cell-list">
                 {cells.map((cell) => (
                   <div
                     key={cell.id}
                     className={`cell-card ${cell.id === selectedCellId ? 'active' : ''}`}
                   >
-                    <button
-                      type="button"
-                      className="cell-main-button"
-                      onClick={() => handleSelectCell(cell.id)}
-                    >
-                      <strong>{cell.name}</strong>
-                      <span>
-                        {cell.id === selectedCellId ? '目前控制場次' : '等待控制'} ·{' '}
-                        {cell.lineCount || 0} 行字幕
-                      </span>
-                    </button>
+                    <div className="cell-access-row">
+                      <button type="button" className="cell-main-button"
+                        disabled={changingAccess || Boolean(cell.endedAt) || cell.id === selectedCellId}
+                        onClick={() => handleSelectCell(cell.id)}>
+                        <strong>{cell.name}</strong>
+                        <span>
+                          <b className={cell.endedAt || activityEnded ? 'cell-ended' : 'cell-status'}>
+                            {cell.endedAt ? '已結束' : activityEnded ? '活動已結束'
+                              : cell.id !== selectedCellId ? '尚未開始' : displayEnabled ? '演出中' : '字幕已遮蔽'}
+                          </b>
+                          {cell.id === selectedCellId && ' · 目前控制場次'} · {cell.lineCount || 0} 行字幕
+                        </span>
+                      </button>
+                      {!activityEnded && <div className="cell-card-actions">
+                        {!cell.endedAt && cell.id !== selectedCellId && (
+                          <button type="button" disabled={changingAccess} onClick={() => handleSelectCell(cell.id)}>啟用場次</button>
+                        )}
+                        <button type="button" className={cell.endedAt ? '' : 'subtle-button danger-button'}
+                          disabled={changingAccess} onClick={() => changeCellAccess(cell)}>
+                          {cell.endedAt ? '重新開放' : '結束此場次'}
+                        </button>
+                      </div>}
+                    </div>
                     <div className="cell-card-actions">
                       <button
                         type="button"
@@ -5624,7 +5674,7 @@ const ControlPage = () => {
 <ControlSection panel="settings" activePanel={activePanel} title="活動管理" defaultOpen>
   {activityEnded ? <>
     <p>活動已結束。所有場次的觀眾與投影連結都已停用，劇本仍可編輯。</p>
-    <p className="input-note">重新開放會顯示目前字幕。建議更新所有場次的 QR Code，並重新分享觀眾與投影連結。沿用連結會讓先前的觀眾也能再次觀看。</p>
+    <p className="input-note">重新開放後，單獨結束的場次仍需個別重新開放。建議更新所有場次的 QR Code，並重新分享觀眾與投影連結。沿用連結會讓先前的觀眾也能再次觀看。</p>
     <button type="button" onClick={() => changePublicAccess('rotate')} disabled={changingAccess}>更新 QR Code 並重新開放</button>
     <button type="button" className="subtle-button" onClick={() => changePublicAccess('reuse')} disabled={changingAccess}>沿用原連結重新開放</button>
   </> : <>

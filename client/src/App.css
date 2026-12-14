@@ -2467,8 +2467,21 @@ textarea.script-line-text.editing {
   box-shadow: 0 0 0 1px rgba(59, 130, 246, 0.35);
 }
 
+.cell-access-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .6rem;
+}
+
+.cell-access-row .cell-card-actions { margin-left: auto; }
+.cell-status { color: #93c5fd; }
+.cell-ended { color: #fda4af; }
+
 .cell-main-button {
-  width: 100%;
+  flex: 1 1 12rem;
+  overflow-wrap: anywhere;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -2479,6 +2492,9 @@ textarea.script-line-text.editing {
   padding: 0;
   text-align: left;
 }
+
+.cell-main-button:disabled { background: transparent; cursor: default; }
+.cell-main-button:not(:disabled):hover { background: transparent; color: #bfdbfe; }
 
 .cell-main-button strong {
   font-size: 0.98rem;

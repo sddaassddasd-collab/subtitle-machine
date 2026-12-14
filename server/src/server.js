@@ -1727,7 +1727,7 @@ function getAdminUserPayload(user) {
 
 function getPublicSessionUnavailablePayload(
   role,
-  { session = null, token = '', reason = '' } = {},
+  { session = null, cell = null, token = '', reason = '' } = {},
 ) {
   const roleLabel = role === 'projector' ? '投影端' : '檢視端';
 
@@ -1747,6 +1747,11 @@ function getPublicSessionUnavailablePayload(
       message,
       error: message,
     };
+  }
+
+  if (cell?.endedAt) {
+    const message = '本場演出已結束，感謝您的觀賞';
+    return {reason: 'ended', message, error: message};
   }
 
   const tombstoneStore =
@@ -3697,6 +3702,7 @@ function createCellDefinition(
       ? Math.max(rawCell.currentIndex, 0)
       : 0,
     displayEnabled: rawCell.displayEnabled !== false,
+    endedAt: Number.isFinite(rawCell.endedAt) && rawCell.endedAt > 0 ? rawCell.endedAt : null,
     lines: normalizeScriptLines(rawLines, {
       keepEmpty: true,
       preserveCueBoundaries: true,
@@ -3886,8 +3892,12 @@ function restoreSessionSnapshot(session, snapshot) {
   session.roleColors = snapshot.roleColors;
   // Undo must never restore revoked QR codes or reopen an event.
   if (Array.isArray(snapshot.cells)) {
-    const tokens = new Map(session.cells.map(cell => [cell.id, cell.viewerToken]));
-    session.cells = snapshot.cells.map(cell => ({...cell, viewerToken: tokens.get(cell.id) || createOpaqueToken(18)}));
+    const current = new Map(session.cells.map(cell => [cell.id, cell]));
+    session.cells = snapshot.cells.map(cell => {
+      const existing = current.get(cell.id);
+      return {...cell, viewerToken: existing?.viewerToken || createOpaqueToken(18),
+        endedAt: existing ? existing.endedAt : cell.endedAt};
+    });
   }
   // Older snapshots stored subtitles in cells; current sessions share one timeline.
   const selectedSnapshotCell = session.cells.find((cell) => cell.id === snapshot.selectedCellId);
@@ -3976,6 +3986,7 @@ function ensureSessionStructure(session) {
       ? session.viewerToken.trim()
       : createOpaqueToken(18);
   session.viewerAlias = normalizeViewerAlias(session.viewerAlias);
+  session.legacyViewerCellId = typeof session.legacyViewerCellId === 'string' ? session.legacyViewerCellId : '';
   session.projectorToken =
     typeof session.projectorToken === 'string' && session.projectorToken.trim()
       ? session.projectorToken.trim()
@@ -4175,6 +4186,7 @@ function serializeSessionForStorage(session) {
     title: normalized.title,
     viewerToken: normalized.viewerToken,
     viewerAlias: normalized.viewerAlias,
+    legacyViewerCellId: normalized.legacyViewerCellId,
     projectorToken: normalized.projectorToken,
     status: normalized.status,
     createdAt: normalized.createdAt,
@@ -4233,6 +4245,7 @@ function serializeSessionForStorage(session) {
       id: cell.id,
       name: cell.name,
       viewerToken: cell.viewerToken,
+      endedAt: cell.endedAt,
       currentIndex: cell.currentIndex,
       displayEnabled: cell.displayEnabled,
       languageSources: cell.languageSources,
@@ -4358,6 +4371,7 @@ function rotatePublicLinks(session) {
   for (const cell of session.cells) cell.viewerToken = createOpaqueToken(18);
   session.viewerToken = createOpaqueToken(18);
   session.viewerAlias = '';
+  session.legacyViewerCellId = '';
   session.projectorToken = createOpaqueToken(18);
 }
 
@@ -8193,6 +8207,7 @@ function getSessionSummary(session) {
     title: normalized.title,
     viewerToken: normalized.viewerToken,
     viewerAlias: normalized.viewerAlias,
+    legacyViewerCellId: normalized.legacyViewerCellId,
     projectorToken: normalized.projectorToken,
     status: normalized.status,
     createdAt: normalized.createdAt,
@@ -8222,6 +8237,7 @@ function getSessionSummary(session) {
       id: cell.id,
       name: cell.name,
       viewerToken: cell.viewerToken,
+      endedAt: cell.endedAt,
       currentIndex: cell.currentIndex,
       displayEnabled: cell.displayEnabled,
       lineCount: Array.isArray(cell.lines) ? cell.lines.length : 0,
@@ -8449,7 +8465,12 @@ function getViewerPayloadBase(session, viewerCellId = null, options = {}) {
     musicText,
     transcription,
   } = getSessionDisplayState(session);
-  const includeLines = normalized.status === 'active' && !options.followOnly && options.includeLines !== false;
+  const viewerCell = viewerCellId
+    ? normalized.cells.find((cell) => cell.id === viewerCellId) || null
+    : getSelectedCell(normalized);
+  const isActiveCell = !viewerCellId || viewerCell?.id === normalized.selectedCellId;
+  const canReadScript = isActiveCell && !viewerCell?.endedAt && normalized.status === 'active';
+  const includeLines = canReadScript && !options.followOnly && options.includeLines !== false;
   const sourceLines = ensureSessionLines(normalized);
   const publicLines = includeLines
     ? sourceLines.map(line => toDisplayLine(normalized, line))
@@ -8458,21 +8479,22 @@ function getViewerPayloadBase(session, viewerCellId = null, options = {}) {
     sourceLines.length > 0
       ? Math.min(Math.max(normalized.currentIndex, 0), sourceLines.length - 1)
       : 0;
-  const viewerCell = viewerCellId
-    ? normalized.cells.find((cell) => cell.id === viewerCellId) || null
-    : getSelectedCell(normalized);
-  const isActiveCell = !viewerCell || viewerCell.id === normalized.selectedCellId;
   const viewerToken = viewerCell?.viewerToken || normalized.viewerToken;
   const viewerRevision = Number.isSafeInteger(options.revision)
     ? options.revision
     : getViewerStateRevision(normalized.id);
   // Two previous cues, the current cue and six following cues.
   // Legacy prompter clients can continue requesting the full lines array.
-  const cueWindow = options.followOnly && isActiveCell && normalized.displayEnabled &&
+  const cueWindow = options.followOnly && isActiveCell && !viewerCell?.endedAt && normalized.displayEnabled &&
     getCaptionMode(normalized) !== 'live' ? {
       cellId: normalized.selectedCellId, startIndex: Math.max(0, currentIndex - 2), currentIndex, total: sourceLines.length,
       lines: sourceLines.slice(Math.max(0, currentIndex - 2), currentIndex + 7).map(line => toDisplayLine(normalized, line)),
     } : null;
+
+  if (viewerCell?.endedAt || (viewerCellId && !viewerCell)) {
+    return {sessionId: normalized.id, status: 'ended', viewerRevision, line: null,
+      text: '', displayEnabled: false, source: 'hidden', liveEntries: [], liveLines: []};
+  }
 
   if (!isActiveCell) {
     return {
@@ -8497,7 +8519,6 @@ function getViewerPayloadBase(session, viewerCellId = null, options = {}) {
       roleColorEnabled: normalized.roleColorEnabled,
       source: 'waiting',
       waitingMessage: '本場次尚未開始',
-      transcription,
     };
   }
 
@@ -8778,6 +8799,12 @@ function getSessionByViewerToken(viewerToken) {
   );
 }
 
+function getLegacyViewerCell(session) {
+  return session.legacyViewerCellId
+    ? session.cells.find(cell => cell.id === session.legacyViewerCellId)
+    : getSelectedCell(session);
+}
+
 function getViewerTargetByToken(viewerToken) {
   if (typeof viewerToken !== 'string' || !viewerToken.trim()) return null;
   const token = viewerToken.trim();
@@ -8786,7 +8813,8 @@ function getViewerTargetByToken(viewerToken) {
     const cell = session.cells.find((entry) => entry.viewerToken === token);
     if (cell) return { session, cell };
     if (session.viewerToken === token) {
-      return { session, cell: getSelectedCell(session) };
+      const cell = getLegacyViewerCell(session);
+      return cell ? {session, cell} : null;
     }
   }
   return null;
@@ -8974,11 +9002,12 @@ function clearAllLatestRoomStateKeyframes() {
   latestRoomStateKeyframes.clear();
 }
 
-function emitLatestRoomState(roomName, eventName, payload) {
+function emitLatestRoomState(roomName, eventName, payload, excludedRooms = []) {
+  const recipients = () => excludedRooms.length ? io.to(roomName).except(excludedRooms) : io.to(roomName);
   // Viewer-facing state is a complete snapshot. If a mobile browser is
   // suspended or its transport is congested, dropping an older snapshot is
   // safer than buffering it and replaying stale captions later.
-  io.to(roomName).volatile.emit(eventName, payload);
+  recipients().volatile.emit(eventName, payload);
 
   // Volatile delivery can also drop the final packet on long-polling clients.
   // Coalesce the burst and reliably send only its newest snapshot once the
@@ -8989,7 +9018,7 @@ function emitLatestRoomState(roomName, eventName, payload) {
   const timer = setTimeout(() => {
     latestRoomStateKeyframes.delete(keyframeKey);
     if (!hasSocketRoomConnections(roomName)) return;
-    io.to(roomName).emit(eventName, payload);
+    recipients().emit(eventName, payload);
   }, LATEST_STATE_KEYFRAME_DELAY_MS);
   if (typeof timer.unref === 'function') timer.unref();
   latestRoomStateKeyframes.set(keyframeKey, timer);
@@ -9064,7 +9093,7 @@ function broadcastLiveTranscriptionState(sessionId, stream) {
   broadcastControlOutput(session);
 
   const selectedCell = getSelectedCell(session);
-  if (selectedCell?.id) {
+  if (selectedCell?.id && !selectedCell.endedAt) {
     const selectedViewerRoom = `viewer:${sessionId}:${selectedCell.id}`;
     const selectedPrompterRoom = `prompter:${sessionId}:${selectedCell.id}`;
     const selectedFollowRoom = `prompter-follow:${sessionId}:${selectedCell.id}`;
@@ -9147,10 +9176,15 @@ function broadcastLiveTranslationState(sessionId, stream, languageCode) {
   // Translation deltas are intentionally sent only to viewers that requested
   // this language. They must never trigger the full viewer/control payload,
   // which includes every script line and can delay microphone audio delivery.
+  // Language rooms span scenes. Waiting audiences must not receive live text.
+  const excludedRooms = (session.cells || [])
+    .filter(cell => cell.endedAt || cell.id !== session.selectedCellId)
+    .flatMap(cell => ['viewer', 'prompter', 'prompter-follow'].map(prefix => `${prefix}:${sessionId}:${cell.id}`));
   emitLatestRoomState(
     getLiveTranslationRoom(sessionId, languageCode),
     'viewer:translation-patch',
     payload,
+    excludedRooms,
   );
 
   // Use the same small patch for the projector so translations cannot replace
@@ -9168,6 +9202,7 @@ function broadcastViewerState(sessionId) {
   if (session.status === 'ended') return;
 
   session.cells.forEach((cell) => {
+    if (cell.endedAt) return;
     const viewerRoom = `viewer:${sessionId}:${cell.id}`;
     if (hasSocketRoomConnections(viewerRoom)) {
       emitLatestRoomState(
@@ -12048,10 +12083,11 @@ app.get('/api/viewer-entry/:viewerAlias', (req, res) => {
   const viewerAlias =
     typeof req.params.viewerAlias === 'string' ? req.params.viewerAlias.trim() : '';
   const session = resolveViewerEntrySession(viewerAlias);
-  if (session?.status === 'ended') {
-    return res.status(410).json(getPublicSessionUnavailablePayload('viewer', {session}));
+  const cell = session && getLegacyViewerCell(session);
+  if (session?.status === 'ended' || cell?.endedAt) {
+    return res.status(410).json(getPublicSessionUnavailablePayload('viewer', {session, cell}));
   }
-  if (!session) {
+  if (!cell) {
     return res.status(410).json({
       reason: 'missing',
       message: '找不到檢視端入口',
@@ -12068,8 +12104,8 @@ app.get('/api/viewer-entry/:viewerAlias', (req, res) => {
 
 app.get('/api/viewer/:viewerToken/cues', (req, res) => {
   const target = getViewerTargetByToken(req.params.viewerToken);
-  if (!target || target.session.status === 'ended') {
-    return res.status(410).json(getPublicSessionUnavailablePayload('viewer', {session: target?.session, token: req.params.viewerToken}));
+  if (!target || target.session.status === 'ended' || target.cell.endedAt) {
+    return res.status(410).json(getPublicSessionUnavailablePayload('viewer', {session: target?.session, cell: target?.cell, token: req.params.viewerToken}));
   }
   const {session, cell} = target;
   if ((cell && cell.id !== session.selectedCellId) || req.query.cellId !== session.selectedCellId ||
@@ -12088,8 +12124,8 @@ app.get('/api/viewer/:viewerToken', (req, res) => {
   const viewerToken =
     typeof req.params.viewerToken === 'string' ? req.params.viewerToken.trim() : '';
   const target = getViewerTargetByToken(viewerToken);
-  if (!target || target.session.status === 'ended') {
-    return res.status(410).json(getPublicSessionUnavailablePayload('viewer', {session: target?.session, token: viewerToken}));
+  if (!target || target.session.status === 'ended' || target.cell.endedAt) {
+    return res.status(410).json(getPublicSessionUnavailablePayload('viewer', {session: target?.session, cell: target?.cell, token: viewerToken}));
   }
   res.json(
     getViewerPayload(target.session, target.cell?.id, {
@@ -12151,14 +12187,23 @@ app.put('/api/session/:sessionId/viewer-alias', requireAuth, (req, res) => {
   res.json(getControlPayload(session));
 });
 
-function revokePublicAccess(session) {
-  clearLatestRoomStateKeyframesForSession(session.id);
-  const viewerExpiry = getPublicSessionUnavailablePayload('viewer', {session});
-  const projectorExpiry = getPublicSessionUnavailablePayload('projector', {session});
+function revokePublicAccess(session, cell = null) {
+  if (cell) {
+    for (const prefix of ['viewer', 'prompter', 'prompter-follow']) {
+      const room = `${prefix}:${session.id}:${cell.id}`;
+      const event = prefix === 'viewer' ? 'viewer' : 'prompter';
+      clearLatestRoomStateKeyframe(room, `${event}:update`);
+      clearLatestRoomStateKeyframe(room, `${event}:live-update`);
+    }
+  } else {
+    clearLatestRoomStateKeyframesForSession(session.id);
+  }
+  const viewerExpiry = getPublicSessionUnavailablePayload('viewer', {session, cell});
+  const projectorExpiry = cell ? null : getPublicSessionUnavailablePayload('projector', {session});
   // Detach even if a suspended client never processes the notification.
   for (const socket of io.sockets.sockets.values()) {
     const data = socket.data;
-    if (data.viewerSessionId === session.id) {
+    if (data.viewerSessionId === session.id && (!cell || data.viewerCellId === cell.id)) {
       socket.leave(data.viewerRoom);
       if (data.liveTranslationLanguage) socket.leave(getLiveTranslationRoom(session.id, data.liveTranslationLanguage));
       delete data.viewerRoom;
@@ -12167,14 +12212,18 @@ function revokePublicAccess(session) {
       delete data.liveTranslationLanguage;
       socket.emit('viewer:expired', viewerExpiry);
     }
-    if (data.projectorSessionId === session.id) {
+    if (!cell && data.projectorSessionId === session.id) {
       socket.leave(`projector:${session.id}`);
       delete data.projectorSessionId;
       socket.emit('projector:expired', projectorExpiry);
     }
   }
-  clearProjectorPresence(session.id);
-  projectorConnections.delete(session.id);
+  if (cell) {
+    scheduleViewerDemandBroadcast(session.id);
+  } else {
+    clearProjectorPresence(session.id);
+    projectorConnections.delete(session.id);
+  }
 }
 
 app.post('/api/session/:sessionId/end', requireAuth, async (req, res) => {
@@ -12288,12 +12337,54 @@ app.put('/api/session/:sessionId/cells/:cellId', requireAuth, (req, res) => {
   res.json(getControlPayload(session));
 });
 
+// Closing a scene only changes audience access. The operator retains the
+// current cue, projector, audio capture and control of the shared script.
+function changeCellAccess(ending) {
+  return async (req, res) => {
+    const session = getOwnedSessionFromRequest(req, res);
+    if (!session) return;
+    const cell = session.cells.find(entry => entry.id === req.params.cellId);
+    if (!cell) return res.status(404).json({error: '找不到場次'});
+    if (session.status === 'ended') {
+      return res.status(409).json({error: '請先在活動管理重新開放整場活動'});
+    }
+    if (ending) {
+      cell.endedAt ||= Date.now();
+      // A legacy shared link must not start following the next audience.
+      if (cell.id === session.selectedCellId) session.legacyViewerCellId ||= cell.id;
+      revokePublicAccess(session, cell);
+    } else {
+      cell.endedAt = null;
+    }
+    try {
+      await persistSession(session, {throwOnError: true});
+    } catch (error) {
+      console.error('Failed to save scene access:', error);
+      const current = session.cells.find(entry => entry.id === req.params.cellId);
+      if (current) {
+        current.endedAt ||= Date.now();
+        revokePublicAccess(session, current);
+      }
+      broadcastControlState(session.id);
+      return res.status(503).json({error: '未能儲存場次狀態，已暫停該場觀看。請確認儲存服務。'});
+    }
+    broadcastControlState(session.id);
+    res.json(getControlPayload(session));
+  };
+}
+
+app.post('/api/session/:sessionId/cells/:cellId/end', requireAuth, changeCellAccess(true));
+app.post('/api/session/:sessionId/cells/:cellId/reopen', requireAuth, changeCellAccess(false));
+
 app.post('/api/session/:sessionId/cells/:cellId/select', requireAuth, (req, res) => {
   const session = getOwnedSessionFromRequest(req, res);
   if (!session) return;
   const cell = session.cells.find((entry) => entry.id === req.params.cellId);
   if (!cell) {
     return res.status(404).json({ error: '找不到場次' });
+  }
+  if (cell.endedAt) {
+    return res.status(409).json({error: '此場次已結束，請先重新開放'});
   }
   const previousCell = getSelectedCell(session);
   if (previousCell) {
@@ -13844,17 +13935,18 @@ io.on('connection', (socket) => {
     if (role === 'viewer' || role === 'prompter') {
       const viewerTarget = viewerToken ? getViewerTargetByToken(viewerToken) : null;
       const viewerSession = viewerTarget?.session;
-      if (!viewerSession || viewerSession.status === 'ended') {
+      const viewerCell = viewerTarget?.cell;
+      if (!viewerSession || viewerSession.status === 'ended' || viewerCell.endedAt) {
         socket.emit(
           'viewer:expired',
           getPublicSessionUnavailablePayload('viewer', {
             session: viewerSession,
+            cell: viewerCell,
             token: viewerToken,
           }),
         );
         return;
       }
-      const viewerCell = viewerTarget?.cell || getSelectedCell(viewerSession);
       const lockedPrompter = role === 'prompter' && followOnly === true;
       const roomPrefix = role === 'prompter' ? lockedPrompter ? 'prompter-follow' : 'prompter' : 'viewer';
       const previousViewerSessionId =
@@ -13971,7 +14063,10 @@ io.on('connection', (socket) => {
     if (typeof reply !== 'function') return;
     const {publicRole, projectorSessionId, viewerSessionId} = socket.data;
     const session = getSessionRecord(publicRole === 'projector' ? projectorSessionId : viewerSessionId);
-    reply({active: session?.status === 'active'});
+    const allowed = publicRole === 'projector' || session?.cells.some(
+      cell => cell.id === socket.data.viewerCellId && !cell.endedAt,
+    );
+    reply({active: session?.status === 'active' && allowed});
   });
 
   socket.on('auto-follow:displayed', ({ decisionId } = {}) => {
@@ -13994,7 +14089,8 @@ io.on('connection', (socket) => {
           language.code.toLowerCase() === requestedLanguageCode.toLowerCase(),
       )?.code || '';
     const liveSession = getSession(sessionId);
-    if (!liveSession || liveSession.status === 'ended') return;
+    if (!liveSession || liveSession.status === 'ended' ||
+      !liveSession.cells.some(cell => cell.id === socket.data.viewerCellId && !cell.endedAt)) return;
     const currentSourceLanguage = normalizeTranscriptionSourceLanguage(
       transcriptionStreams.get(sessionId)?.language ||
         liveSession?.transcriptionLanguage,
@@ -16050,7 +16146,10 @@ app.get('/v/:viewerAlias', (req, res) => {
   const viewerAlias =
     typeof req.params.viewerAlias === 'string' ? req.params.viewerAlias.trim() : '';
   const session = resolveViewerEntrySession(viewerAlias);
-  if (session?.status === 'ended') return res.status(410).send('本場演出已結束，感謝您的觀賞。');
+  const cell = session && getLegacyViewerCell(session);
+  if (session && (session.status === 'ended' || !cell || cell.endedAt)) {
+    return res.status(410).send('本場演出已結束，感謝您的觀賞。');
+  }
   const redirectTarget = session
     ? getViewerEntryRedirectPath(session)
     : viewerAlias
