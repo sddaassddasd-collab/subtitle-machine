@@ -195,3 +195,26 @@ test('automatic following matches speech across multiline subtitles', t => {
   assert.equal(f.session.currentIndex, 1);
   assert.equal(f.session.subtitleControlMode, 'auto');
 });
+
+test('manual cue acknowledgements require the active connection, scene and line', t => {
+  const f = fixture(); t.after(() => f.dispose());
+  const cue = {connectionId: 'editing-socket', cellId: f.session.selectedCellId, lineId: 'second', index: 1};
+  for (const stale of [{connectionId: 'old'}, {cellId: 'other'}, {lineId: 'removed'}, {index: 100}]) {
+    assert.equal(f.socket('setCurrentIndex', {...cue, ...stale}).ok, false);
+    assert.equal(f.session.currentIndex, 0);
+  }
+  assert.deepEqual(f.socket('setCurrentIndex', cue), {ok: true, index: 1});
+  assert.equal(f.session.currentIndex, 1);
+  const patch = f.events.find(event => event.name === 'control:position');
+  assert.equal(patch.payload.lineId, 'second');
+  assert.equal(patch.payload.lines, undefined);
+  assert.equal(f.events.some(event => event.name === 'control:update'), false);
+});
+
+test('projector disconnect choice persists and reaches projector payload', t => {
+  const f = fixture(); t.after(() => f.dispose());
+  assert.equal(f.displays()[1].blankOnDisconnect, false);
+  f.socket('setProjectorDisconnect', {blank: true});
+  assert.equal(f.reload().blankOnDisconnect, true);
+  assert.equal(f.displays()[1].blankOnDisconnect, true);
+});

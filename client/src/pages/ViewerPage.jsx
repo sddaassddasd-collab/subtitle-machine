@@ -5,7 +5,9 @@ import { useLocation, useNavigate, useParams } from 'react-router-dom'
 import FollowPrompter from '../components/FollowPrompter'
 import CaptionSurface from '../components/CaptionSurface'
 import {latestCaptionRows} from '../lib/caption-frame'
-import { PublicDisplayGate, publicViewMode } from '../lib/public-display'
+import ScreenAwake from '../components/ScreenAwake'
+import {readPreference, savePreference, preferredMode} from '../lib/viewer-preferences'
+import { PublicDisplayGate } from '../lib/public-display'
 import { io } from 'socket.io-client'
 import { useAutoFollowDisplayAck } from '../lib/useAutoFollowDisplayAck'
 import {
@@ -28,7 +30,7 @@ const PUBLIC_RECOVERY_JITTER_MS = 600
 
 const getInitialViewerFontPercent = (key = VIEWER_FONT_STORAGE_KEY) => {
   if (typeof window === 'undefined') return DEFAULT_VIEWER_FONT_PERCENT
-  const value = window.localStorage.getItem(key)
+  const value = readPreference(key)
   const stored = value === null ? DEFAULT_VIEWER_FONT_PERCENT : Number(value)
   if (!Number.isFinite(stored)) return DEFAULT_VIEWER_FONT_PERCENT
   return Math.min(
@@ -47,7 +49,20 @@ const ViewerPage = () => {
 const ViewerDisplay = ({token: resolvedViewerToken, onExpired, onTimeout}) => {
   const location = useLocation()
   const navigate = useNavigate()
-  const mode = publicViewMode(location.search)
+  const [mode, setMode] = useState(() => preferredMode(location.search))
+  useEffect(() => { setMode(preferredMode(location.search)) }, [location.search])
+  const [toolbarHidden, setToolbarHidden] = useState(false)
+  const hideTimer = useRef(null)
+  const reveal = useCallback(() => {
+    clearTimeout(hideTimer.current)
+    setToolbarHidden(false)
+    hideTimer.current = setTimeout(() => setToolbarHidden(true), 5500)
+  }, [])
+  useEffect(() => {
+    reveal()
+    return () => clearTimeout(hideTimer.current)
+  }, [reveal, mode])
+  const languageKey = useRef('')
   const isPrompter = mode === 'prompter'
   const [line, setLine] = useState(null)
   const [liveEntries, setLiveEntries] = useState([])
@@ -65,7 +80,7 @@ const ViewerDisplay = ({token: resolvedViewerToken, onExpired, onTimeout}) => {
     useState([])
   const [selectedLiveLanguage, setSelectedLiveLanguage] = useState(() => {
     if (typeof window === 'undefined') return 'source'
-    return window.localStorage.getItem(VIEWER_LIVE_LANGUAGE_STORAGE_KEY) || 'source'
+    return readPreference(VIEWER_LIVE_LANGUAGE_STORAGE_KEY) || 'source'
   })
   const [languages, setLanguages] = useState([])
   const [viewerDefaultLanguageId, setViewerDefaultLanguageId] = useState('primary')
@@ -79,6 +94,8 @@ const ViewerDisplay = ({token: resolvedViewerToken, onExpired, onTimeout}) => {
   const [cueWindow, setCueWindow] = useState(null)
   const [currentIndex, setCurrentIndex] = useState(0)
   const pageRef = useRef(null)
+  const [expanded, setExpanded] = useState(false)
+  const fullscreenPending = useRef(false)
   const gateRef = useRef(null)
   if (!gateRef.current) gateRef.current = new PublicDisplayGate(mode)
   const rejoinRef = useRef(null)
@@ -103,15 +120,53 @@ const ViewerDisplay = ({token: resolvedViewerToken, onExpired, onTimeout}) => {
   const liveTranscriptionPatchRef = useRef({ streamId: '', revision: 0 })
 
   useEffect(() => {
+    const viewport = document.querySelector('meta[name="viewport"]')
+    const originalViewport = viewport.content
+    viewport.content = `${originalViewport}, viewport-fit=cover`
+    document.documentElement.classList.add('viewer-document')
+    const syncFullscreen = () => {
+      setExpanded(Boolean(document.fullscreenElement && document.fullscreenElement === pageRef.current))
+    }
+    document.addEventListener('fullscreenchange', syncFullscreen)
+    return () => {
+      document.removeEventListener('fullscreenchange', syncFullscreen)
+      document.documentElement.classList.remove('viewer-document')
+      viewport.content = originalViewport
+    }
+  }, [])
+
+  const toggleFullscreen = async () => {
+    const page = pageRef.current
+    if (!page || fullscreenPending.current) return
+    fullscreenPending.current = true
+    try {
+      if (document.fullscreenElement === page) {
+        await document.exitFullscreen()
+      } else if (expanded) {
+        setExpanded(false)
+      } else if (document.fullscreenEnabled && page.requestFullscreen) {
+        await page.requestFullscreen()
+      } else {
+        setExpanded(true)
+      }
+    } catch {
+      // Keep the in-page toggle usable when the browser declines fullscreen.
+      if (page === pageRef.current) setExpanded(true)
+    } finally {
+      fullscreenPending.current = false
+    }
+  }
+
+  useEffect(() => {
     if (typeof window === 'undefined') return
-    window.localStorage.setItem(
+    savePreference(
       VIEWER_FONT_STORAGE_KEY,
       String(viewerFontPercent),
     )
   }, [viewerFontPercent])
 
   useEffect(() => {
-    window.localStorage.setItem(PROMPTER_FONT_STORAGE_KEY, String(prompterFontPercent))
+    savePreference(PROMPTER_FONT_STORAGE_KEY, String(prompterFontPercent))
   }, [prompterFontPercent])
 
   useEffect(() => {
@@ -161,6 +216,14 @@ const ViewerDisplay = ({token: resolvedViewerToken, onExpired, onTimeout}) => {
     lineSourceRef.current = next.source
     setCaptionPresentation(next.captionPresentation)
     setLineSource(next.source)
+    if (payload.sessionId && languageKey.current !== 'viewer.language.' + payload.sessionId) {
+      languageKey.current = 'viewer.language.' + payload.sessionId
+      const preferred = readPreference(languageKey.current)
+      if (preferred && next.languages.some(lang => lang.id === preferred)) {
+        setSelectedLanguageId(preferred)
+        setHasLanguageOverride(true)
+      }
+    }
     setLanguages(next.languages)
     setViewerDefaultLanguageId(
       resolveAvailableLanguageId(next.languages, next.defaultLanguageId),
@@ -172,7 +235,7 @@ const ViewerDisplay = ({token: resolvedViewerToken, onExpired, onTimeout}) => {
     setRoleColorEnabled(next.roleColorEnabled)
     hasLoadedStateRef.current = true
     setHasLoadedState(true)
-    setConnectionIssue('')
+    setConnectionIssue(socketRef.current?.connected ? '' : '即時連線中斷，正在重連')
     setFatalError('')
     prompterDisplayPayload.current = requestedMode === 'prompter' ? payload : null
     if (requestedMode !== 'prompter' || next.source !== 'script' || !next.enabled) observeAutoFollowDisplay(payload)
@@ -263,8 +326,8 @@ const ViewerDisplay = ({token: resolvedViewerToken, onExpired, onTimeout}) => {
 
     socket.on('connect', () => {
       clearRecoveryTimer()
-      setConnectionIssue('')
       joinViewerSession()
+      setConnectionIssue('')
     })
 
     socket.on('disconnect', () => {
@@ -275,9 +338,7 @@ const ViewerDisplay = ({token: resolvedViewerToken, onExpired, onTimeout}) => {
     })
 
     socket.on('connect_error', () => {
-      if (hasLoadedStateRef.current) {
-        setConnectionIssue('與伺服器連線不穩，正在重新連線')
-      }
+      setConnectionIssue('連線中斷，正在重試')
       scheduleRecoveryFetch()
     })
 
@@ -358,6 +419,11 @@ const ViewerDisplay = ({token: resolvedViewerToken, onExpired, onTimeout}) => {
       socket.connect()
       scheduleRecoveryFetch()
     }
+    const offline = () => {
+      setConnectionIssue('網路中斷，正在重新連線')
+      socket.disconnect()
+    }
+    window.addEventListener('offline', offline)
     window.addEventListener('online', recoverConnection)
 
     return () => {
@@ -367,6 +433,7 @@ const ViewerDisplay = ({token: resolvedViewerToken, onExpired, onTimeout}) => {
       socket.removeAllListeners()
       rejoinRef.current = null
       clearRecoveryTimer()
+      window.removeEventListener('offline', offline)
       window.removeEventListener('online', recoverConnection)
       socketRef.current = null
       socket.disconnect()
@@ -381,7 +448,7 @@ const ViewerDisplay = ({token: resolvedViewerToken, onExpired, onTimeout}) => {
   useEffect(() => {
     selectedLiveLanguageRef.current = effectiveLiveLanguage
     if (typeof window !== 'undefined') {
-      window.localStorage.setItem(
+      savePreference(
         VIEWER_LIVE_LANGUAGE_STORAGE_KEY,
         selectedLiveLanguage,
       )
@@ -427,7 +494,7 @@ const ViewerDisplay = ({token: resolvedViewerToken, onExpired, onTimeout}) => {
   ])
 
   useEffect(() => {
-    if (selectedLiveLanguage === 'source') return
+    if (!hasLoadedState || lineSource !== 'transcription' || !liveTranslationLanguages.length || selectedLiveLanguage === 'source') return
     if (
       !liveTranslationLanguages.some(
         (language) => language?.code === selectedLiveLanguage,
@@ -435,7 +502,7 @@ const ViewerDisplay = ({token: resolvedViewerToken, onExpired, onTimeout}) => {
     ) {
       setSelectedLiveLanguage('source')
     }
-  }, [liveTranslationLanguages, selectedLiveLanguage, transcriptionLanguage])
+  }, [liveTranslationLanguages, selectedLiveLanguage, transcriptionLanguage, lineSource, hasLoadedState])
 
   useEffect(() => {
     if (lineSource !== 'transcription' || captionPresentation.performance) return
@@ -474,11 +541,11 @@ const ViewerDisplay = ({token: resolvedViewerToken, onExpired, onTimeout}) => {
     )
   }
 
-  if (!hasLoadedState && connectionIssue) {
+  if (!hasLoadedState) {
     return (
       <div className="viewer-page">
         <div className="no-session">
-          <h2>正在重新連線</h2>
+          <h2>{connectionIssue ? '正在重新連線' : '正在同步字幕…'}</h2>
           <p>{connectionIssue}</p>
         </div>
       </div>
@@ -556,8 +623,14 @@ const ViewerDisplay = ({token: resolvedViewerToken, onExpired, onTimeout}) => {
     <div
       ref={pageRef}
       className={`viewer-page public-display${isPrompter ? ' viewer-page--prompter' : ''}`}
+      data-expanded={expanded}
+      data-idle={toolbarHidden}
+      onPointerDownCapture={reveal}
+      onKeyDownCapture={reveal}
+      onFocusCapture={reveal}
       style={{ '--viewer-font-scale': viewerFontScale }}
     >
+      <meta name="theme-color" content="#000000" />
       <header className="public-display-header">
         <div className="viewer-toolbar">
           <div className="viewer-mode-switch" role="group" aria-label="顯示模式">
@@ -565,8 +638,9 @@ const ViewerDisplay = ({token: resolvedViewerToken, onExpired, onTimeout}) => {
               className="viewer-toolbar-button" aria-pressed={mode === nextMode}
               onClick={() => {
                 const params = new URLSearchParams(location.search)
-                if (nextMode === 'prompter') params.set('mode', 'prompter')
-                else params.delete('mode')
+                setMode(nextMode)
+                savePreference('viewer.mode', nextMode)
+                params.set('mode', nextMode)
                 navigate({ pathname: location.pathname, search: params.toString() }, { replace: true })
               }}>{nextMode === 'viewer' ? '單行' : '多行'}</button>)}
           </div>
@@ -601,7 +675,8 @@ const ViewerDisplay = ({token: resolvedViewerToken, onExpired, onTimeout}) => {
               }
               aria-label="切換語言"
             >
-              <span aria-hidden="true">▾</span>
+              <span aria-hidden="true">{lineSource === 'transcription' && !captionPresentation.performance
+                ? selectedLiveLanguageName : selectedLanguageName}</span> ▾
               <select
                 value={
                   lineSource === 'transcription' && !captionPresentation.performance
@@ -612,6 +687,7 @@ const ViewerDisplay = ({token: resolvedViewerToken, onExpired, onTimeout}) => {
                   if (lineSource === 'transcription' && !captionPresentation.performance) {
                     setSelectedLiveLanguage(event.target.value)
                   } else {
+                    if (languageKey.current) savePreference(languageKey.current, event.target.value)
                     setSelectedLanguageId(event.target.value)
                     setHasLanguageOverride(true)
                   }
@@ -639,7 +715,15 @@ const ViewerDisplay = ({token: resolvedViewerToken, onExpired, onTimeout}) => {
               </select>
             </label>
           )}
-
+          <ScreenAwake />
+          <button type="button" title={expanded ? "離開全螢幕" : "全螢幕"} className="viewer-fullscreen-button" onClick={toggleFullscreen}
+            aria-label="全螢幕檢視" aria-pressed={expanded}>
+            <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <path d={expanded
+                ? 'M3 9h6V3 M15 3v6h6 M21 15h-6v6 M9 21v-6H3'
+                : 'M9 3H3v6 M15 3h6v6 M21 15v6h-6 M9 21H3v-6'} />
+            </svg>
+          </button>
         </div>
 
         {displayEnabled && musicActive && (

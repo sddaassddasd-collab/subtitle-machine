@@ -399,3 +399,33 @@ test('ending a waiting scene keeps the current scene live and survives a whole a
   assert.equal((await post(path + '/reopen')).status, 200);
   assert.equal((await request(f.app, '/api/viewer/' + waiting.viewerToken)).payload.source, 'waiting');
 });
+
+test('active audience counts connections once and opening scripts restore as a separate program', async t => {
+  const f = fixture(); t.after(() => f.dispose());
+  const {session, cookie} = f;
+  const root = '/api/session/' + session.id;
+  const viewerToken = session.cells[0].viewerToken;
+  const one = f.connect('one');
+  one.send('join', {role: 'viewer', viewerToken});
+  one.send('join', {role: 'prompter', viewerToken, followOnly: true});
+  f.connect('two').send('join', {role: 'viewer', viewerToken});
+  f.connect('waiting').send('join', {role: 'viewer', viewerToken: f.other.viewerToken});
+  const state = (await request(f.app, root, {cookie})).payload;
+  assert.equal(state.audienceCount, 2);
+  assert.equal(state.showBackups.length, 1);
+  assert.equal(state.showBackups[0].script, undefined);
+  const url = root + '/show-backups/' + state.showBackups[0].id;
+  assert.equal((await request(f.app, url)).status, 401);
+  session.lines[0].text = '修改';
+  const backup = await request(f.app, url, {cookie});
+  assert.equal(backup.status, 200);
+  assert.equal(backup.cache, 'no-store');
+  assert.equal(backup.payload.session.sharedLines[0].text, '台詞0');
+  assert.equal(backup.payload.session.cells[0].viewerToken, undefined);
+  const restored = await request(f.app, '/api/session/import', {cookie, body: backup.payload});
+  assert.equal(restored.status, 201);
+  assert.notEqual(restored.payload.session.id, session.id);
+  assert.equal(restored.payload.lines.length, 1000);
+  assert.equal(restored.payload.lines[0].translations.en, 'Line 0');
+  assert.deepEqual(restored.payload.showBackups, []);
+});

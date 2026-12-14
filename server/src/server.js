@@ -1,4 +1,5 @@
 const {SILENCE_TIMEOUT_REASON, normalizeSilenceTimeout, reachedSilenceTimeout} = require('./silence-timeout');
+const {createSessionWrites} = require('./session-writes');
 const express = require('express');
 const SCRIPT_END_REASON = 'script_end';
 const SCRIPT_END_GRACE_MS = 3000;
@@ -9,6 +10,7 @@ const http = require('http');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
+const {gzipSync, gunzipSync} = require('node:zlib');
 const { Server } = require('socket.io');
 const WebSocket = require('ws');
 const { OpenAI } = require('openai');
@@ -1499,7 +1501,7 @@ function persistApplicationStore({ throwOnError = false } = {}) {
       expiresAt: record.expiresAt,
     })),
     sessions: Array.from(sessions.values()).map((session) =>
-      serializeSessionForStorage(session),
+      ({...serializeSessionForStorage(session), showBackups: session.showBackups}),
     ),
   };
 
@@ -4220,6 +4222,7 @@ function serializeSessionForStorage(session) {
     projectorDefaultLanguageId: normalized.projectorDefaultLanguageId,
     projectorSecondaryLanguageId: normalized.projectorSecondaryLanguageId,
     projectorLayout: normalized.projectorLayout,
+    blankOnDisconnect: normalized.blankOnDisconnect === true,
     projectorDisplayMode: normalized.automaticLive ? 'script' : normalized.projectorDisplayMode,
     projectorLanguageMode: normalized.projectorLanguageMode,
     projectorRevision: normalized.projectorRevision,
@@ -4319,6 +4322,7 @@ function createImportedSessionFromBackup(payload, authUser) {
     throw new Error('備份檔缺少節目 ID，無法保留原本節目');
   }
 
+  delete rawSession.showBackups;
   rawSession.ownerUserId = resolveImportedSessionOwnerUserId(
     rawSession.ownerUserId,
     authUser,
@@ -8233,6 +8237,7 @@ function getSessionSummary(session) {
     projectorLanguageMode: normalized.projectorLanguageMode,
     projectorRevision: normalized.projectorRevision,
     projectorStatus: getPublicProjectorStatus(normalized),
+    blankOnDisconnect: normalized.blankOnDisconnect === true,
     cells: normalized.cells.map((cell) => ({
       id: cell.id,
       name: cell.name,
@@ -8259,6 +8264,9 @@ function getControlPayload(session) {
     sessionId: normalized.id,
     output: getProjectorPayload(normalized),
     session: getSessionSummary(normalized),
+    audienceCount: audienceCount(normalized),
+    saveState: sessionWrites.status(normalized),
+    showBackups: showBackupList(normalized),
     recognitionLanguageHints: DEEPGRAM_LANGUAGE_HINTS,
     lines,
     languageSources: getPublicCellLanguageSources(
@@ -8622,7 +8630,7 @@ function getViewerPayloadBase(session, viewerCellId = null, options = {}) {
 }
 
 function getProjectorPayload(session) {
-  return withPerformanceCaption(session, getProjectorPayloadBase(session));
+  return {...withPerformanceCaption(session, getProjectorPayloadBase(session)), blankOnDisconnect: session.blankOnDisconnect === true};
 }
 
 function getProjectorPayloadBase(session) {
@@ -8911,6 +8919,46 @@ function clearScheduledCurrentIndexPersist(sessionId) {
   currentIndexPersistTimers.delete(sessionId);
 }
 
+const sessionWrites = createSessionWrites({
+  write: () => persistApplicationStore({throwOnError: true}),
+  isCurrent: session => sessions.get(session.id) === session,
+  notify: (session, status) => io.to(`control:${session.id}`).emit('control:save', {status}),
+});
+
+function audienceCount(session) {
+  if (session.status === 'ended' || session.cells.find(cell => cell.id === session.selectedCellId)?.endedAt) return 0;
+  const rooms = io.sockets.adapter.rooms;
+  const audience = new Set();
+  for (const role of ['viewer', 'prompter', 'prompter-follow']) {
+    const base = `${role}:${session.id}`;
+    for (const room of [base, base + ':' + session.selectedCellId]) {
+      for (const id of rooms.get(room) || []) audience.add(id);
+    }
+  }
+  return audience.size;
+}
+
+// Keep a bounded set of script-only versions. Do not duplicate QR tokens,
+// recording data, transcription settings or the backup history itself.
+function captureShowBackup(session) {
+  const cell = session.cells.find(entry => entry.id === session.selectedCellId);
+  if (!cell || cell.endedAt || session.status === 'ended' || !session.lines.length) return false;
+  const versions = session.showBackups ||= [];
+  if (versions.some(entry => entry.cellId === cell.id && !entry.closed)) return false;
+  const {id, title, languages, roles, roleColors, lines} = session;
+  const script = JSON.stringify({id, title, languages, roles, roleColors, sharedLines: lines,
+    selectedCellId: cell.id, cells: [{id: cell.id, name: cell.name, languageSources: cell.languageSources}]});
+  versions.unshift({id: crypto.randomUUID(), cellId: cell.id, name: cell.name, at: Date.now(),
+    compressed: gzipSync(script, {level: 1}).toString('base64')});
+  versions.length = Math.min(versions.length, 5);
+  io.to(`control:${session.id}`).emit('control:backups', showBackupList(session));
+  return true;
+}
+
+function showBackupList(session) {
+  return (session.showBackups || []).map(({id, name, at}) => ({id, name, at}));
+}
+
 function persistSession(session, options) {
   if (!session) return;
   if (session.recordings?.length) {
@@ -8920,17 +8968,35 @@ function persistSession(session, options) {
   autoFollowHistory.sync(session);
   clearScheduledCurrentIndexPersist(session.id);
   storeSessionInMemory(session);
-  return persistApplicationStore(options);
+  return sessionWrites.save(session, options);
+}
+
+// HTTP edits must not claim success until durable storage confirms the write.
+// Memory retains the new version on failure; the retry always uses current data.
+async function saveSessionEdit(session, res) {
+  try {
+    await persistSession(session, {throwOnError: true});
+    return true;
+  } catch (error) {
+    console.error('Failed to save edit:', error);
+    broadcastControlState(session.id);
+    broadcastViewerState(session.id);
+    res.status(503).json({error: '變更已套用，但儲存失敗，正在自動重試。請勿重複操作。'});
+    return false;
+  }
 }
 
 function persistSessionCurrentIndexSoon(session) {
   if (!session) return;
+  captureShowBackup(session);
   storeSessionInMemory(session);
 
-  clearScheduledCurrentIndexPersist(session.id);
+  // Bound the time to disk even when cues arrive continuously.
+  if (currentIndexPersistTimers.has(session.id)) return;
+  sessionWrites.begin(session);
   const timer = setTimeout(() => {
     currentIndexPersistTimers.delete(session.id);
-    persistApplicationStore();
+    if (sessions.get(session.id) === session) void sessionWrites.save(session);
   }, CURRENT_INDEX_PERSIST_DELAY_MS);
 
   if (typeof timer.unref === 'function') {
@@ -9028,6 +9094,8 @@ function scheduleViewerDemandBroadcast(sessionId) {
   if (!sessionId || viewerDemandBroadcastTimers.has(sessionId)) return;
   const timer = setTimeout(() => {
     viewerDemandBroadcastTimers.delete(sessionId);
+    const session = getSessionRecord(sessionId);
+    if (session) io.to(`control:${sessionId}`).emit('control:audience', {cellId: session.selectedCellId, count: audienceCount(session)});
     broadcastTranscriptionState(sessionId);
   }, VIEWER_DEMAND_BROADCAST_DELAY_MS);
   if (typeof timer.unref === 'function') timer.unref();
@@ -9257,6 +9325,7 @@ function broadcastViewerState(sessionId) {
 
 function applyCurrentIndexChange(session, nextIndex, options = {}) {
   if (!session) return false;
+  const wasLive = session.automaticLive;
   const hadCaptionHandoff = options.manualOverride && holdingCaption(session);
   if (options.manualOverride && session.automaticLive) {
     const performance = getPerformanceFollower(session);
@@ -9285,8 +9354,9 @@ function applyCurrentIndexChange(session, nextIndex, options = {}) {
     if (manualOverride) {
       if (nextIndex === session.currentIndex && session.lines[nextIndex]) autoFollowHistory.enter(session, nextIndex,
         {...followHistoryClock(session.id), source: 'manual', reason: 'reselect_current'});
-      persistSession(session);
-      broadcastControlState(session.id);
+      persistSessionCurrentIndexSoon(session);
+      if (hadCaptionHandoff || wasLive) broadcastControlState(session.id);
+      else broadcastControlPosition(session);
       if (hadCaptionHandoff) {
         session.projectorRevision = normalizeProjectorRevision(session.projectorRevision + 1);
         broadcastViewerState(session.id);
@@ -9339,7 +9409,7 @@ function applyCurrentIndexChange(session, nextIndex, options = {}) {
   if (selectedCell) selectedCell.currentIndex = nextIndex;
   persistSessionCurrentIndexSoon(session);
   broadcastViewerState(session.id);
-  if (manualOverride) broadcastControlState(session.id);
+  if (hadCaptionHandoff || wasLive) broadcastControlState(session.id);
   else broadcastControlPosition(session);
   return true;
 }
@@ -11871,17 +11941,17 @@ app.get('/api/sessions', requireAuth, (req, res) => {
   res.json({ sessions: visibleSessions });
 });
 
-app.post('/api/session', requireSessionManager, (req, res) => {
+app.post('/api/session', requireSessionManager, async (req, res) => {
   const session = createSessionRecord(req.authUser?.id || SHARED_ACCESS_USER_ID);
   const requestedTitle = sanitizeLineText(req.body?.title || '');
   if (requestedTitle) {
     session.title = requestedTitle.slice(0, 60);
   }
-  persistSession(session);
+  if (!await saveSessionEdit(session, res)) return;
   res.json(getControlPayload(session));
 });
 
-app.post('/api/session/import', requireSessionManager, (req, res) => {
+app.post('/api/session/import', requireSessionManager, async (req, res) => {
   try {
     const session = regenerateImportedSessionIdentity(
       createImportedSessionFromBackup(req.body, req.authUser),
@@ -11895,7 +11965,7 @@ app.post('/api/session/import', requireSessionManager, (req, res) => {
     syncSelectedCellLines(session);
     clearPublicSessionTombstones(session);
     sessions.set(session.id, ensureSessionStructure(session));
-    persistSession(session);
+    if (!await saveSessionEdit(session, res)) return;
     res.status(201).json(getControlPayload(session));
   } catch (error) {
     res.status(400).json({
@@ -11916,14 +11986,14 @@ app.get('/api/session/:sessionId/recognition-brief', requireAuth, (req, res) => 
   res.json(normalizeRecognitionBrief(session.recognitionBrief));
 });
 
-app.put('/api/session/:sessionId/recognition-brief', requireAuth, (req, res) => {
+app.put('/api/session/:sessionId/recognition-brief', requireAuth, async (req, res) => {
   const session = getOwnedSessionFromRequest(req, res);
   if (!session) return;
   const brief = normalizeRecognitionBrief(req.body);
   session.recognitionBrief = brief;
   const stream = transcriptionStreams.get(session.id);
   if (stream) stream.recognitionBrief = recognitionGuidance(brief);
-  persistSession(session);
+  if (!await saveSessionEdit(session, res)) return;
   res.json(brief);
 });
 
@@ -11960,13 +12030,24 @@ app.delete('/api/session/:sessionId', requireAuth, async (req, res) => {
   }
 });
 
+app.get('/api/session/:sessionId/show-backups/:backupId', requireAuth, (req, res) => {
+  const session = getOwnedSessionFromRequest(req, res);
+  if (!session) return;
+  const entry = session.showBackups?.find(item => item.id === req.params.backupId);
+  if (!entry) return res.status(404).json({error: '找不到劇本版本'});
+  res.set('Cache-Control', 'no-store').attachment('script.session-backup.json').json({
+    kind: SESSION_BACKUP_KIND, version: SESSION_BACKUP_VERSION, exportedAt: entry.at,
+    session: JSON.parse(gunzipSync(Buffer.from(entry.compressed, 'base64')).toString('utf8')),
+  });
+});
+
 app.get('/api/session/:sessionId/backup', requireAuth, (req, res) => {
   const session = getOwnedSessionFromRequest(req, res);
   if (!session) return;
   res.json(buildSessionBackupPayload(session));
 });
 
-app.put('/api/session/:sessionId/title', requireAuth, (req, res) => {
+app.put('/api/session/:sessionId/title', requireAuth, async (req, res) => {
   const session = getOwnedSessionFromRequest(req, res);
   if (!session) return;
 
@@ -11980,12 +12061,12 @@ app.put('/api/session/:sessionId/title', requireAuth, (req, res) => {
 
   pushSessionHistory(session);
   session.title = nextTitle;
-  persistSession(session);
+  if (!await saveSessionEdit(session, res)) return;
   broadcastControlState(session.id);
   res.json(getControlPayload(session));
 });
 
-app.post('/api/session/:sessionId/roles', requireAuth, (req, res) => {
+app.post('/api/session/:sessionId/roles', requireAuth, async (req, res) => {
   const session = getOwnedSessionFromRequest(req, res);
   if (!session) return;
 
@@ -12002,12 +12083,12 @@ app.post('/api/session/:sessionId/roles', requireAuth, (req, res) => {
     ...session,
     roles: [...session.roles, roleName],
   });
-  persistSession(session);
+  if (!await saveSessionEdit(session, res)) return;
   broadcastControlState(session.id);
   res.json(getControlPayload(session));
 });
 
-app.put('/api/session/:sessionId/role-color', requireAuth, (req, res) => {
+app.put('/api/session/:sessionId/role-color', requireAuth, async (req, res) => {
   const session = getOwnedSessionFromRequest(req, res);
   if (!session) return;
   const role = normalizeRoleName(req.body?.role);
@@ -12023,14 +12104,14 @@ app.put('/api/session/:sessionId/role-color', requireAuth, (req, res) => {
     pushSessionHistory(session);
     if (next === null) delete session.roleColors[role];
     else session.roleColors[role] = next;
-    persistSession(session);
+    if (!await saveSessionEdit(session, res)) return;
     broadcastControlState(session.id);
     broadcastViewerState(session.id);
   }
   res.json(getControlPayload(session));
 });
 
-app.put('/api/session/:sessionId/roles/:roleName', requireAuth, (req, res) => {
+app.put('/api/session/:sessionId/roles/:roleName', requireAuth, async (req, res) => {
   const session = getOwnedSessionFromRequest(req, res);
   if (!session) return;
 
@@ -12049,13 +12130,13 @@ app.put('/api/session/:sessionId/roles/:roleName', requireAuth, (req, res) => {
   pushSessionHistory(session);
   renameSessionRole(session, previousRole, nextRole);
   syncSelectedCellLines(session);
-  persistSession(session);
+  if (!await saveSessionEdit(session, res)) return;
   broadcastControlState(session.id);
   broadcastViewerState(session.id);
   res.json(getControlPayload(session));
 });
 
-app.delete('/api/session/:sessionId/roles/:roleName', requireAuth, (req, res) => {
+app.delete('/api/session/:sessionId/roles/:roleName', requireAuth, async (req, res) => {
   const session = getOwnedSessionFromRequest(req, res);
   if (!session) return;
 
@@ -12067,7 +12148,7 @@ app.delete('/api/session/:sessionId/roles/:roleName', requireAuth, (req, res) =>
   pushSessionHistory(session);
   deleteSessionRole(session, roleName);
   syncSelectedCellLines(session);
-  persistSession(session);
+  if (!await saveSessionEdit(session, res)) return;
   broadcastControlState(session.id);
   broadcastViewerState(session.id);
   res.json(getControlPayload(session));
@@ -12156,7 +12237,7 @@ app.get('/api/projector/:projectorToken', (req, res) => {
   res.json(getProjectorPayload(session));
 });
 
-app.put('/api/session/:sessionId/viewer-alias', requireAuth, (req, res) => {
+app.put('/api/session/:sessionId/viewer-alias', requireAuth, async (req, res) => {
   const session = getOwnedSessionFromRequest(req, res);
   if (!session) return;
 
@@ -12182,7 +12263,7 @@ app.put('/api/session/:sessionId/viewer-alias', requireAuth, (req, res) => {
   }
 
   session.viewerAlias = nextViewerAlias;
-  persistSession(session);
+  if (!await saveSessionEdit(session, res)) return;
   broadcastControlState(session.id);
   res.json(getControlPayload(session));
 });
@@ -12254,6 +12335,7 @@ app.post('/api/session/:sessionId/reopen', requireAuth, async (req, res) => {
   }
   if (req.body.links === 'rotate') rotatePublicLinks(session);
   session.status = 'active';
+  for (const backup of session.showBackups || []) backup.closed = true;
   session.endedAt = null;
   session.displayEnabled = true;
   getSelectedCell(session).displayEnabled = true;
@@ -12273,31 +12355,31 @@ app.post('/api/session/:sessionId/reopen', requireAuth, async (req, res) => {
   res.json(getControlPayload(session));
 });
 
-app.post('/api/session/:sessionId/undo', requireAuth, (req, res) => {
+app.post('/api/session/:sessionId/undo', requireAuth, async (req, res) => {
   const session = getOwnedSessionFromRequest(req, res);
   if (!session) return;
   if (!undoSessionHistory(session)) {
     return res.status(400).json({ error: '目前沒有可復原的操作' });
   }
-  persistSession(session);
+  if (!await saveSessionEdit(session, res)) return;
   broadcastControlState(session.id);
   broadcastViewerState(session.id);
   res.json(getControlPayload(session));
 });
 
-app.post('/api/session/:sessionId/redo', requireAuth, (req, res) => {
+app.post('/api/session/:sessionId/redo', requireAuth, async (req, res) => {
   const session = getOwnedSessionFromRequest(req, res);
   if (!session) return;
   if (!redoSessionHistory(session)) {
     return res.status(400).json({ error: '目前沒有可重做的操作' });
   }
-  persistSession(session);
+  if (!await saveSessionEdit(session, res)) return;
   broadcastControlState(session.id);
   broadcastViewerState(session.id);
   res.json(getControlPayload(session));
 });
 
-app.post('/api/session/:sessionId/cells', requireAuth, (req, res) => {
+app.post('/api/session/:sessionId/cells', requireAuth, async (req, res) => {
   const session = getOwnedSessionFromRequest(req, res);
   if (!session) return;
   pushSessionHistory(session);
@@ -12313,13 +12395,13 @@ app.post('/api/session/:sessionId/cells', requireAuth, (req, res) => {
   session.selectedCellId = cell.id;
   session.currentIndex = 0;
   syncSelectedCellLines(session);
-  persistSession(session);
+  if (!await saveSessionEdit(session, res)) return;
   broadcastControlState(session.id);
   broadcastViewerState(session.id);
   res.json(getControlPayload(session));
 });
 
-app.put('/api/session/:sessionId/cells/:cellId', requireAuth, (req, res) => {
+app.put('/api/session/:sessionId/cells/:cellId', requireAuth, async (req, res) => {
   const session = getOwnedSessionFromRequest(req, res);
   if (!session) return;
   const cell = session.cells.find((entry) => entry.id === req.params.cellId);
@@ -12332,7 +12414,7 @@ app.put('/api/session/:sessionId/cells/:cellId', requireAuth, (req, res) => {
   }
   pushSessionHistory(session);
   cell.name = nextName;
-  persistSession(session);
+  if (!await saveSessionEdit(session, res)) return;
   broadcastControlState(session.id);
   res.json(getControlPayload(session));
 });
@@ -12350,6 +12432,7 @@ function changeCellAccess(ending) {
     }
     if (ending) {
       cell.endedAt ||= Date.now();
+      for (const entry of session.showBackups || []) if (entry.cellId === cell.id) entry.closed = true;
       // A legacy shared link must not start following the next audience.
       if (cell.id === session.selectedCellId) session.legacyViewerCellId ||= cell.id;
       revokePublicAccess(session, cell);
@@ -12376,7 +12459,7 @@ function changeCellAccess(ending) {
 app.post('/api/session/:sessionId/cells/:cellId/end', requireAuth, changeCellAccess(true));
 app.post('/api/session/:sessionId/cells/:cellId/reopen', requireAuth, changeCellAccess(false));
 
-app.post('/api/session/:sessionId/cells/:cellId/select', requireAuth, (req, res) => {
+app.post('/api/session/:sessionId/cells/:cellId/select', requireAuth, async (req, res) => {
   const session = getOwnedSessionFromRequest(req, res);
   if (!session) return;
   const cell = session.cells.find((entry) => entry.id === req.params.cellId);
@@ -12398,13 +12481,14 @@ app.post('/api/session/:sessionId/cells/:cellId/select', requireAuth, (req, res)
   );
   session.displayEnabled = cell.displayEnabled !== false;
   syncSelectedCellLines(session);
-  persistSession(session);
+  if (audienceCount(session) || getProjectorConnectionCount(session.id)) captureShowBackup(session);
+  if (!await saveSessionEdit(session, res)) return;
   broadcastControlState(session.id);
   broadcastViewerState(session.id);
   res.json(getControlPayload(session));
 });
 
-app.delete('/api/session/:sessionId/cells/:cellId', requireAuth, (req, res) => {
+app.delete('/api/session/:sessionId/cells/:cellId', requireAuth, async (req, res) => {
   const session = getOwnedSessionFromRequest(req, res);
   if (!session) return;
   if (session.cells.length <= 1) {
@@ -12421,13 +12505,13 @@ app.delete('/api/session/:sessionId/cells/:cellId', requireAuth, (req, res) => {
     session.currentIndex = 0;
   }
   syncSelectedCellLines(session);
-  persistSession(session);
+  if (!await saveSessionEdit(session, res)) return;
   broadcastControlState(session.id);
   broadcastViewerState(session.id);
   res.json(getControlPayload(session));
 });
 
-app.post('/api/session/:sessionId/languages', requireAuth, (req, res) => {
+app.post('/api/session/:sessionId/languages', requireAuth, async (req, res) => {
   const session = getOwnedSessionFromRequest(req, res);
   if (!session) return;
   const name = sanitizeLineText(req.body?.name || '').slice(0, 40);
@@ -12446,13 +12530,13 @@ app.post('/api/session/:sessionId/languages', requireAuth, (req, res) => {
     ),
   );
   ensureSessionLanguages(session);
-  persistSession(session);
+  if (!await saveSessionEdit(session, res)) return;
   broadcastControlState(session.id);
   broadcastViewerState(session.id);
   res.json(getControlPayload(session));
 });
 
-app.put('/api/session/:sessionId/languages/:languageId', requireAuth, (req, res) => {
+app.put('/api/session/:sessionId/languages/:languageId', requireAuth, async (req, res) => {
   const session = getOwnedSessionFromRequest(req, res);
   if (!session) return;
 
@@ -12477,13 +12561,13 @@ app.put('/api/session/:sessionId/languages/:languageId', requireAuth, (req, res)
     languageIndex,
   );
   ensureSessionLanguages(session);
-  persistSession(session);
+  if (!await saveSessionEdit(session, res)) return;
   broadcastControlState(session.id);
   broadcastViewerState(session.id);
   res.json(getControlPayload(session));
 });
 
-app.delete('/api/session/:sessionId/languages/:languageId', requireAuth, (req, res) => {
+app.delete('/api/session/:sessionId/languages/:languageId', requireAuth, async (req, res) => {
   const session = getOwnedSessionFromRequest(req, res);
   if (!session) return;
   const { languageId } = req.params;
@@ -12518,7 +12602,7 @@ app.delete('/api/session/:sessionId/languages/:languageId', requireAuth, (req, r
       .filter((line) => lineHasAnyLanguageText(line)),
   }));
   syncSelectedCellLines(session);
-  persistSession(session);
+  if (!await saveSessionEdit(session, res)) return;
   broadcastControlState(session.id);
   broadcastViewerState(session.id);
   res.json(getControlPayload(session));
@@ -12527,7 +12611,7 @@ app.delete('/api/session/:sessionId/languages/:languageId', requireAuth, (req, r
 app.put(
   '/api/session/:sessionId/cells/:cellId/languages/:languageId/simple-import',
   requireAuth,
-  (req, res) => {
+  async (req, res) => {
     const session = getOwnedSessionFromRequest(req, res);
     if (!session) return;
 
@@ -12589,7 +12673,7 @@ app.put(
           : line,
       );
       if (session.selectedCellId === cell.id) syncSelectedCellLines(session);
-      persistSession(session);
+      if (!await saveSessionEdit(session, res)) return;
       broadcastControlState(session.id);
       broadcastViewerState(session.id);
     }
@@ -12608,7 +12692,7 @@ app.put(
   },
 );
 
-app.post('/api/session/:sessionId/lines/:lineId/languages/:languageId/alignment/confirm', requireAuth, (req, res) => {
+app.post('/api/session/:sessionId/lines/:lineId/languages/:languageId/alignment/confirm', requireAuth, async (req, res) => {
   const session = getOwnedSessionFromRequest(req, res);
   if (!session) return;
   const languageId = req.params.languageId;
@@ -12625,7 +12709,7 @@ app.post('/api/session/:sessionId/lines/:lineId/languages/:languageId/alignment/
   pushSessionHistory(session);
   const confirmed = { ...review, status: 'confirmed', primaryHash: alignmentHash(line.text), targetHash: alignmentHash(text) };
   session.lines[index] = createLineRecord({ ...line, alignmentReviews: { ...line.alignmentReviews, [languageId]: confirmed } });
-  persistSession(session);
+  if (!await saveSessionEdit(session, res)) return;
   broadcastControlState(session.id);
   res.json(getControlPayload(session));
 });
@@ -12719,7 +12803,7 @@ app.post(
       session.cells.forEach(cell => { cell.lines = nextLines; });
       applied = true;
       syncSelectedCellLines(session);
-      persistSession(session);
+      if (!await saveSessionEdit(session, res)) return;
       broadcastControlState(session.id);
       broadcastViewerState(session.id);
 
@@ -12827,7 +12911,7 @@ app.post(
         normalizedLines.length,
         '解析劇本',
       );
-      persistSession(session);
+      if (!await saveSessionEdit(session, res)) return;
       broadcastControlState(session.id);
       broadcastViewerState(session.id);
 
@@ -12847,7 +12931,7 @@ app.post(
   },
 );
 
-app.put('/api/session/:sessionId/lines', requireAuth, (req, res) => {
+app.put('/api/session/:sessionId/lines', requireAuth, async (req, res) => {
   const session = getOwnedSessionFromRequest(req, res);
   if (!session) return;
 
@@ -12877,13 +12961,13 @@ app.put('/api/session/:sessionId/lines', requireAuth, (req, res) => {
     cell.lines.length,
     '匯入字幕',
   );
-  persistSession(session);
+  if (!await saveSessionEdit(session, res)) return;
   broadcastControlState(session.id);
   broadcastViewerState(session.id);
   res.json(controlPayload);
 });
 
-app.delete('/api/session/:sessionId/lines', requireAuth, (req, res) => {
+app.delete('/api/session/:sessionId/lines', requireAuth, async (req, res) => {
   const session = getOwnedSessionFromRequest(req, res);
   if (!session) return;
 
@@ -12900,7 +12984,7 @@ app.delete('/api/session/:sessionId/lines', requireAuth, (req, res) => {
   session.selectedCellId = cell.id;
   session.currentIndex = 0;
   syncSelectedCellLines(session);
-  persistSession(session);
+  if (!await saveSessionEdit(session, res)) return;
   broadcastControlState(session.id);
   broadcastViewerState(session.id);
   res.json(getControlPayload(session));
@@ -12922,14 +13006,14 @@ app.post('/api/session/:sessionId/current', requireAuth, (req, res) => {
   res.json(getControlPayload(session));
 });
 
-app.post('/api/session/:sessionId/display', requireAuth, (req, res) => {
+app.post('/api/session/:sessionId/display', requireAuth, async (req, res) => {
   const session = getOwnedSessionFromRequest(req, res);
   if (!session) return;
   if (session.status === 'ended') return res.status(409).json({error: '請先重新開放活動'});
   session.displayEnabled = Boolean(req.body?.displayEnabled);
   const selectedCell = getSelectedCell(session);
   if (selectedCell) selectedCell.displayEnabled = session.displayEnabled;
-  persistSession(session);
+  if (!await saveSessionEdit(session, res)) return;
   broadcastControlState(session.id);
   broadcastViewerState(session.id);
   res.json(getControlPayload(session));
@@ -13990,6 +14074,10 @@ io.on('connection', (socket) => {
       socket.data.publicRole = role;
       socket.data.followOnly = lockedPrompter;
       socket.data.viewerSessionId = viewerSession.id;
+      if (previousViewerSessionId !== viewerSession.id) scheduleViewerDemandBroadcast(previousViewerSessionId);
+      scheduleViewerDemandBroadcast(viewerSession.id);
+      if ((!viewerCell || viewerCell.id === viewerSession.selectedCellId) && captureShowBackup(viewerSession))
+        persistSession(viewerSession);
       if (role === 'prompter') {
         socket.emit(
           'prompter:update',
@@ -14029,6 +14117,7 @@ io.on('connection', (socket) => {
       socket.data.publicRole = 'projector';
       socket.data.projectorSessionId = projectorSession.id;
       addProjectorConnection(projectorSession.id, socket.id);
+      captureShowBackup(projectorSession);
       markProjectorPresence(projectorSession.id);
       setProjectorStatus(projectorSession, {
         level: PROJECTOR_STATUS_LEVELS.INFO,
@@ -14055,7 +14144,7 @@ io.on('connection', (socket) => {
     else socket.leave(`control-position:${session.id}`);
     socket.data.publicRole = 'control';
     socket.data.controlSessionId = session.id;
-    broadcastControlState(session.id);
+    socket.emit('control:update', getControlPayload(session));
   });
 
   // Confirm access without normalizing or transferring the script.
@@ -14937,11 +15026,22 @@ io.on('connection', (socket) => {
     },
   );
 
-  socket.on('setCurrentIndex', ({ sessionId, index }) => {
+  socket.on('control:retry-save', ({sessionId}) => {
     const session = getOwnedSocketSession(sessionId);
-    if (!session) return;
+    if (session && sessionWrites.status(session) === 'error') void persistSession(session);
+  });
 
+  socket.on('setCurrentIndex', ({ sessionId, index, cellId, lineId, connectionId }, ack) => {
+    const session = getOwnedSocketSession(sessionId, {normalize: false});
+    if (!session || !Number.isInteger(index) || !session.lines[index] ||
+        (connectionId != null && connectionId !== socket.id) ||
+        (cellId != null && cellId !== session.selectedCellId) ||
+        (lineId != null && lineId !== session.lines[index].id)) {
+      if (typeof ack === 'function') ack({ok: false});
+      return;
+    }
     applyCurrentIndexChange(session, index, { manualOverride: true });
+    if (typeof ack === 'function') ack({ok: session.currentIndex === index, index: session.currentIndex});
   });
 
   socket.on('shiftIndex', ({ sessionId, delta }) => {
@@ -15015,9 +15115,19 @@ io.on('connection', (socket) => {
     broadcastViewerState(sessionId);
   });
 
-  socket.on('setDisplay', ({ sessionId, displayEnabled }) => {
+  socket.on('setProjectorDisconnect', ({sessionId, blank}) => {
     const session = getOwnedSocketSession(sessionId);
-    if (!session) return;
+    if (!session || typeof blank !== 'boolean') return;
+    session.blankOnDisconnect = blank;
+    persistSession(session);
+    broadcastControlState(sessionId);
+    broadcastProjectorState(sessionId);
+  });
+
+  socket.on('setDisplay', ({ sessionId, displayEnabled, cellId, connectionId }) => {
+    const session = getOwnedSocketSession(sessionId);
+    if (!session || (cellId != null && cellId !== session.selectedCellId) ||
+        (connectionId != null && connectionId !== socket.id)) return;
 
     if (session.status === 'ended') return;
     session.displayEnabled = Boolean(displayEnabled);
@@ -15353,14 +15463,16 @@ io.on('connection', (socket) => {
         }
       }
 
-      persistSession(session);
+      const saving = persistSession(session, {throwOnError: true});
       broadcastControlState(sessionId);
       broadcastViewerState(sessionId);
-      acknowledge({
+      const confirm = () => acknowledge({
         ok: true,
         lineId: nextLine.id,
         removed: !lineHasAnyLanguageText(nextLine),
       });
+      if (saving?.then) saving.then(confirm, () => acknowledge({ok: false, reason: 'save_failed', currentText: sanitized}));
+      else confirm();
     },
   );
 

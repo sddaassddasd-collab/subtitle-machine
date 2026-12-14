@@ -18,6 +18,7 @@ import RecognitionBriefSettings from '../components/RecognitionBriefSettings'
 import {APP_BUILD} from '../lib/build-info'
 import {CaptureSession} from '../lib/capture-session'
 import {CaptureHealthOutbox} from '../lib/capture-health'
+import {useCueWindow} from '../lib/useCueWindow'
 import {resolveControlPosition} from '../lib/control-position'
 import {
   areProjectorLayoutsEqual,
@@ -1030,6 +1031,17 @@ const ControlPage = () => {
   const liveLineIdRef = useRef(null)
   const lineInsertionAnchorIdRef = useRef(null)
   const pendingCueRequestRef = useRef(null)
+  const [pendingIndex, setPendingIndex] = useState(null)
+  const [controlLink, setControlLink] = useState('syncing')
+  const controlReady = useRef(false)
+  const [saveState, setSaveState] = useState('loading')
+  const [showBackups, setShowBackups] = useState([])
+  const [audienceCount, setAudienceCount] = useState(0)
+  const connected = controlLink === 'ready'
+  const invalidateCue = useCallback(() => {
+    pendingCueRequestRef.current = null
+    setPendingIndex(null)
+  }, [])
   const [cueScrollRequest, setCueScrollRequest] = useState(null)
   const [rightPanelCollapsed, setRightPanelCollapsed] = useState(() => window.innerWidth < 900)
   const [qrCodeUrl, setQrCodeUrl] = useState('')
@@ -1217,23 +1229,25 @@ const ControlPage = () => {
   const micLevelLabel = micLevel.toFixed(3)
   const backendLevelLabel = backendLevel.toFixed(3)
   const backendAckLevelLabel = backendAckLevel.toFixed(3)
-  const micHasTriggerLevel =
-    micDiagnostics.active && micLevel >= autoFollowTriggerThreshold
+  const now = Date.now()
+  const micHasRecentAudio =
+    micDiagnostics.active && micDiagnostics.lastSentAt &&
+    now - micDiagnostics.lastSentAt < 2500
   const micHasRecentSignal =
-    micDiagnostics.active &&
-    micDiagnostics.lastHeardAt &&
-    Date.now() - micDiagnostics.lastHeardAt < 2500
+    micHasRecentAudio && micDiagnostics.lastHeardAt &&
+    now - micDiagnostics.lastHeardAt < 2500
   const backendHasRecentAudio =
-    autoFollow.lastAudioAt && Date.now() - autoFollow.lastAudioAt < 3000
-  const audioBriefLabel = !transcriptionBusy && !micDiagnostics.active
-    ? '未收音'
-    : micHasTriggerLevel
-      ? `有聲音 ${micLevelLabel}`
-      : micHasRecentSignal
-        ? `低音量 ${micLevelLabel}`
-        : backendHasRecentAudio || micDiagnostics.active
-          ? `收音中 ${micLevelLabel}`
-          : '未收到聲音'
+    transcriptionBusy && autoFollow.lastAudioAt && now - autoFollow.lastAudioAt < 3000
+  let audioBriefLabel = '未收音'
+  if (micHasRecentAudio) {
+    if (micLevel >= autoFollowTriggerThreshold) audioBriefLabel = `有聲音 ${micLevelLabel}`
+    else if (micHasRecentSignal) audioBriefLabel = `低音量 ${micLevelLabel}`
+    else audioBriefLabel = `本機收音 ${micLevelLabel}`
+  } else if (backendHasRecentAudio) {
+    audioBriefLabel = `後端收到音訊 ${backendLevelLabel}`
+  } else if (transcriptionBusy || micDiagnostics.active) {
+    audioBriefLabel = '等待音訊讀值'
+  }
   const existingRoleOptions = useMemo(() => {
     const roles = new Set()
     if (Array.isArray(sessionMeta?.roles)) {
@@ -1468,24 +1482,6 @@ const ControlPage = () => {
         ''
       positionCellIdRef.current = nextSelectedCellId
       linesRef.current = nextLines
-      const pendingCueRequest = pendingCueRequestRef.current
-      let effectiveLiveIndex = nextLiveIndex
-      if (pendingCueRequest) {
-        const requestExpired =
-          Date.now() - pendingCueRequest.requestedAt > CUE_CONFIRM_TIMEOUT_MS
-        const requestOutOfRange =
-          nextLines.length <= 0 ||
-          pendingCueRequest.index < 0 ||
-          pendingCueRequest.index >= nextLines.length
-
-        if (requestExpired || requestOutOfRange) {
-          pendingCueRequestRef.current = null
-        } else if (nextLiveIndex === pendingCueRequest.index) {
-          pendingCueRequestRef.current = null
-        } else {
-          effectiveLiveIndex = pendingCueRequest.index
-        }
-      }
       setSessionMeta(nextSession)
       if (Array.isArray(payload?.recognitionLanguageHints)) {
         setRecognitionLanguageHints(payload.recognitionLanguageHints)
@@ -1493,22 +1489,21 @@ const ControlPage = () => {
       if (payload?.output) setOutput(payload.output)
       setLines(nextLines)
       syncLanguageSourceDrafts(nextSelectedCellId, payload?.languageSources)
-      const nextLiveLineId = nextLines[effectiveLiveIndex]?.id || null
+      const nextLiveLineId = nextLines[nextLiveIndex]?.id || null
       const liveLineChanged =
         Boolean(nextLiveLineId) &&
         liveLineIdRef.current !== nextLiveLineId
       if (
         liveLineChanged &&
-        !pendingCueRequestRef.current &&
         !editingModeEnabledRef.current
       ) {
         requestCueScroll(nextLiveLineId)
       }
       liveLineIdRef.current = nextLiveLineId
-      liveCurrentIndexRef.current = effectiveLiveIndex
-      setLiveCurrentIndex(effectiveLiveIndex)
+      liveCurrentIndexRef.current = nextLiveIndex
+      setLiveCurrentIndex(nextLiveIndex)
       setCurrentIndex((prev) =>
-        editingModeEnabledRef.current ? clampLineIndex(prev, nextLines.length) : effectiveLiveIndex,
+        editingModeEnabledRef.current ? clampLineIndex(prev, nextLines.length) : nextLiveIndex,
       )
       setDisplayEnabled(
         typeof payload?.displayEnabled === 'boolean'
@@ -1626,50 +1621,42 @@ const ControlPage = () => {
     pendingLineClickTimeoutRef.current = null
   }, [])
 
-  const queueLineSelection = useCallback(
-    (index) => {
-      clearPendingLineClick()
-      pendingLineClickTimeoutRef.current = window.setTimeout(() => {
-        pendingLineClickTimeoutRef.current = null
-        setEditingCell(null)
-        if (editingModeEnabledRef.current) {
-          setCurrentIndex(index)
-          lineInsertionAnchorIdRef.current = linesRef.current[index]?.id || null
-          return
-        }
-        if (!socketRef.current || !sessionId) return
-        socketRef.current.emit('setCurrentIndex', { sessionId, index })
-        pendingCueRequestRef.current = { index, requestedAt: Date.now() }
-        liveCurrentIndexRef.current = index
-        liveLineIdRef.current = linesRef.current[index]?.id || null
-        lineInsertionAnchorIdRef.current =
-          linesRef.current[index]?.id || null
-        setLiveCurrentIndex(index)
+  const sendCue = useCallback(index => {
+    const socket = socketRef.current
+    const line = linesRef.current[index]
+    if (!controlReady.current || !socket?.connected || !line || !sessionId) return
+    const request = {index, lineId: line.id, cellId: positionCellIdRef.current, connectionId: socket.id, sessionId}
+    pendingCueRequestRef.current = request
+    setPendingIndex(index)
+    // The highlighted cue always comes from the server. Multiple rapid presses
+    // can still advance relative to the latest unconfirmed request.
+    socket.timeout(CUE_CONFIRM_TIMEOUT_MS).emit('setCurrentIndex', request, (error, result) => {
+      if (pendingCueRequestRef.current !== request) return
+      invalidateCue()
+      if (!socket.connected || socket.id !== request.connectionId) return
+      if (error || !result?.ok) {
+        controlReady.current = false
+        setControlLink('syncing')
+        socket.emit('join', {sessionId, role: 'control', controlPositionPatches: true})
+      }
+    })
+  }, [sessionId, invalidateCue])
+
+  const queueLineSelection = useCallback(index => {
+    clearPendingLineClick()
+    if (!editingModeEnabledRef.current && !controlReady.current) return
+    const target = linesRef.current[index]?.id
+    const cell = positionCellIdRef.current
+    pendingLineClickTimeoutRef.current = window.setTimeout(() => {
+      pendingLineClickTimeoutRef.current = null
+      if (cell !== positionCellIdRef.current || target !== linesRef.current[index]?.id) return
+      setEditingCell(null)
+      if (editingModeEnabledRef.current) {
         setCurrentIndex(index)
-        if (!editingModeEnabled) {
-          requestCueScroll(linesRef.current[index]?.id)
-        }
-        if (subtitleControlMode === SUBTITLE_CONTROL_MODES.AUTO) {
-          setSessionMeta((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  subtitleControlMode: SUBTITLE_CONTROL_MODES.MANUAL,
-                }
-              : prev,
-          )
-          setStatus({ kind: 'info', message: '已手動接管，切換為手動模式' })
-        }
-      }, 180)
-    },
-    [
-      clearPendingLineClick,
-      editingModeEnabled,
-      requestCueScroll,
-      sessionId,
-      subtitleControlMode,
-    ],
-  )
+        lineInsertionAnchorIdRef.current = target
+      } else sendCue(index)
+    }, 180)
+  }, [clearPendingLineClick, sendCue])
 
   useEffect(() => {
     if (typeof window === 'undefined') return
@@ -1818,6 +1805,8 @@ const ControlPage = () => {
     transcriptionContextRevisionRef.current += 1
   }, [clearTranscriptionContextSaveTimer, sessionId])
 
+  const cueRange = useCueWindow(lines, editingModeEnabled, cueScrollRequest, scriptListRef, rowRefs)
+
   useLayoutEffect(() => {
     if (!cueScrollRequest || cueScrollRequest.editing !== editingModeEnabledRef.current) return
     const targetIndex = linesRef.current.findIndex(
@@ -1849,28 +1838,10 @@ const ControlPage = () => {
       socket.emit('join', { sessionId, role: 'control', controlPositionPatches: true })
     }
 
-    const refreshSession = async () => {
-      try {
-        const response = await fetch(`/api/session/${sessionId}`)
-        if (!response.ok) {
-          throw new Error('無法載入節目')
-        }
-        const data = await response.json()
-        if (disposed) return
-        applySessionPayload(data)
-      } catch (error) {
-        if (!disposed) {
-          setStatus({
-            kind: 'error',
-            message: error?.message || '無法載入節目',
-          })
-        }
-      }
-    }
-
     const rejoinAndRefresh = () => {
+      controlReady.current = false
+      setControlLink('syncing')
       joinSession()
-      refreshSession()
       void captureHealthRef.current?.flush()
       if (transcriptionContextDirtyRef.current) {
         void persistTranscriptionContext()
@@ -1888,11 +1859,17 @@ const ControlPage = () => {
 
     const handlePositionUpdate = (payload) => {
       const position = resolveControlPosition(payload, {sessionId, cellId: positionCellIdRef.current,
-        lines: linesRef.current, pending: pendingCueRequestRef.current, now: Date.now(), timeoutMs: CUE_CONFIRM_TIMEOUT_MS})
-      if (!position) return
+        lines: linesRef.current})
+      if (!position) {
+        if (controlReady.current && socket.connected) {
+          controlReady.current = false
+          setControlLink('syncing')
+          joinSession()
+        }
+        return
+      }
       const {index, lineId} = position
-      pendingCueRequestRef.current = position.pending
-      if (lineId && lineId !== liveLineIdRef.current && !pendingCueRequestRef.current && !editingModeEnabledRef.current) requestCueScroll(lineId)
+      if (lineId && lineId !== liveLineIdRef.current && !editingModeEnabledRef.current) requestCueScroll(lineId)
       liveLineIdRef.current = lineId || null
       liveCurrentIndexRef.current = index
       setLiveCurrentIndex(index)
@@ -1918,6 +1895,10 @@ const ControlPage = () => {
     }
 
     const markSocketDisconnected = () => {
+      controlReady.current = false
+      clearPendingLineClick()
+      invalidateCue()
+      setControlLink('offline')
       // Audio has its own connection and continues through control reconnects.
       setMicDiagnostics((prev) => ({
         ...prev,
@@ -1947,12 +1928,33 @@ const ControlPage = () => {
       setStatus({ kind: 'info', message: `${label}進行中…` })
     }
 
+    const offline = () => {
+      markSocketDisconnected()
+      socket.disconnect()
+    }
+    const online = () => { if (!disposed) socket.connect() }
+    window.addEventListener('offline', offline)
+    window.addEventListener('online', online)
     socket.on('connect', rejoinAndRefresh)
     socket.on('connect', markSocketConnected)
-    socket.on('reconnect', rejoinAndRefresh)
+    socket.on('connect_error', markSocketDisconnected)
+    socket.on('control:save', ({status}) => setSaveState(status))
+    socket.on('control:backups', setShowBackups)
+    socket.on('control:audience', ({cellId, count}) => {
+      if (positionCellIdRef.current === cellId) setAudienceCount(count)
+    })
     socket.on('disconnect', markSocketDisconnected)
     socket.on('control:capture-health', handleCaptureHealth)
-    socket.on('control:update', applySessionPayload)
+    socket.on('control:update', payload => {
+      if (disposed || !socket.connected || payload?.sessionId !== sessionId) return
+      if (positionCellIdRef.current !== payload.session?.selectedCellId) invalidateCue()
+      setAudienceCount(payload.audienceCount ?? 0)
+      setSaveState(payload.saveState || 'loading')
+      setShowBackups(payload.showBackups || [])
+      applySessionPayload(payload)
+      controlReady.current = true
+      setControlLink('ready')
+    })
     socket.on('control:position', handlePositionUpdate)
     socket.on('control:output', setOutput)
     socket.on('control:transcription', handleTranscriptionUpdate)
@@ -1965,22 +1967,29 @@ const ControlPage = () => {
       markSocketConnected()
       rejoinAndRefresh()
     } else {
-      markSocketDisconnected()
-      refreshSession()
+      setControlLink('syncing')
     }
 
     return () => {
       captureRecovery.cancel()
+      window.removeEventListener('offline', offline)
+      window.removeEventListener('online', online)
       disposed = true
       releaseMicrophoneCapture()
       if (sessionId) {
         socket.emit('transcription:stop', { sessionId })
       }
+      controlReady.current = false
+      invalidateCue()
+      clearPendingLineClick()
+      socket.removeAllListeners()
       socket.disconnect()
       socketRef.current = null
     }
   }, [
     authReady,
+    invalidateCue,
+    clearPendingLineClick,
     user,
     navigate,
     sessionId,
@@ -2078,22 +2087,12 @@ const ControlPage = () => {
     }
   }
 
-  const handleToggleDisplay = () => {
-    if (activityEnded || !socketRef.current || !sessionId) return
-    const nextState = !displayEnabled
-    socketRef.current.emit('setDisplay', {
-      sessionId,
-      displayEnabled: nextState,
-    })
-    setDisplayEnabled(nextState)
-    if (nextState && !editingModeEnabled) {
-      requestCueScroll(linesRef.current[liveCurrentIndexRef.current]?.id)
-    }
-    setStatus({
-      kind: 'info',
-      message: nextState ? '外部字幕已重新顯示' : '檢視端與投影端已遮蔽字幕',
-    })
-  }
+  const handleToggleDisplay = useCallback(() => {
+    const socket = socketRef.current
+    if (activityEnded || !controlReady.current || !socket?.connected || !sessionId) return
+    socket.emit('setDisplay', {sessionId, displayEnabled: !displayEnabled, cellId: positionCellIdRef.current, connectionId: socket.id})
+    if (!displayEnabled && !editingModeEnabled) requestCueScroll(linesRef.current[liveCurrentIndexRef.current]?.id)
+  }, [activityEnded, sessionId, displayEnabled, editingModeEnabled, requestCueScroll])
 
   const handleToggleRoleColorEnabled = () => {
     if (!socketRef.current || !sessionId) return
@@ -2258,59 +2257,14 @@ const ControlPage = () => {
     )
   }
 
-  const handleShiftCurrentIndex = useCallback(
-    (delta) => {
-      if (sessionMeta?.captionMode === 'live') return
-      const normalizedDelta = Number(delta)
-      if (!Number.isFinite(normalizedDelta) || normalizedDelta === 0) return
-      if (!socketRef.current || !sessionId) return
-
-      clearPendingLineClick()
-      setEditingCell(null)
-      const nextIndex = clampLineIndex(
-        liveCurrentIndexRef.current + normalizedDelta,
-        lines.length,
-      )
-      if (nextIndex === liveCurrentIndexRef.current) return
-
-      pendingCueRequestRef.current = {
-        index: nextIndex,
-        requestedAt: Date.now(),
-      }
-      liveCurrentIndexRef.current = nextIndex
-      const nextLineId = lines[nextIndex]?.id || null
-      liveLineIdRef.current = nextLineId
-      setLiveCurrentIndex(nextIndex)
-      setCurrentIndex((prev) =>
-        editingModeEnabled ? clampLineIndex(prev, lines.length) : nextIndex,
-      )
-      if (!editingModeEnabled) requestCueScroll(nextLineId)
-      if (subtitleControlMode === SUBTITLE_CONTROL_MODES.AUTO) {
-        setSessionMeta((prev) =>
-          prev
-            ? {
-                ...prev,
-                subtitleControlMode: SUBTITLE_CONTROL_MODES.MANUAL,
-              }
-            : prev,
-        )
-        setStatus({ kind: 'info', message: '已手動接管，切換為手動模式' })
-      }
-      socketRef.current.emit('setCurrentIndex', {
-        sessionId,
-        index: nextIndex,
-      })
-    },
-    [
-      clearPendingLineClick,
-      editingModeEnabled,
-      lines,
-      requestCueScroll,
-      sessionId,
-      subtitleControlMode,
-      sessionMeta?.captionMode,
-    ],
-  )
+  const handleShiftCurrentIndex = useCallback(delta => {
+    if (sessionMeta?.captionMode === 'live' || !controlReady.current) return
+    clearPendingLineClick()
+    setEditingCell(null)
+    const current = pendingCueRequestRef.current?.index ?? liveCurrentIndexRef.current
+    const nextIndex = clampLineIndex(current + delta, linesRef.current.length)
+    if (nextIndex !== current) sendCue(nextIndex)
+  }, [sessionMeta?.captionMode, clearPendingLineClick, sendCue])
 
   useEffect(() => {
     if (!sessionId) return
@@ -2348,16 +2302,7 @@ const ControlPage = () => {
 
       if (!editingField && (event.metaKey || event.ctrlKey) && key === 'm') {
         event.preventDefault()
-        if (activityEnded || !socketRef.current) return
-        const nextState = !displayEnabled
-        socketRef.current.emit('setDisplay', {
-          sessionId,
-          displayEnabled: nextState,
-        })
-        setDisplayEnabled(nextState)
-        if (nextState && !editingModeEnabled) {
-          requestCueScroll(linesRef.current[liveCurrentIndexRef.current]?.id)
-        }
+        handleToggleDisplay()
         return
       }
 
@@ -2403,7 +2348,7 @@ const ControlPage = () => {
     historyState.canRedo,
     applySessionPayload,
     handleShiftCurrentIndex,
-    requestCueScroll,
+    handleToggleDisplay,
   ])
 
   const handleStartLiveTranscription = async (options = {}) => {
@@ -2654,7 +2599,7 @@ const ControlPage = () => {
           kind: 'error',
           message: '無法更新觀眾翻譯語言設定，請稍後再試',
         })
-        socketRef.current?.emit('join', { sessionId, role: 'control' })
+        socketRef.current?.emit('join', { sessionId, role: 'control', controlPositionPatches: true })
       },
     )
   }
@@ -2668,15 +2613,7 @@ const ControlPage = () => {
       setCurrentIndex(index)
       return
     }
-    if (!socketRef.current || !sessionId) return
-    socketRef.current.emit('setCurrentIndex', { sessionId, index })
-    pendingCueRequestRef.current = { index, requestedAt: Date.now() }
-    liveCurrentIndexRef.current = index
-    liveLineIdRef.current = lines[index]?.id || null
-    lineInsertionAnchorIdRef.current = lines[index]?.id || null
-    setLiveCurrentIndex(index)
-    setCurrentIndex(index)
-    if (!editingModeEnabled) requestCueScroll(lines[index]?.id)
+    sendCue(index)
   }
 
   const handleEditingModeChange = (event) => {
@@ -2992,7 +2929,7 @@ const ControlPage = () => {
           lineId: editingLineId,
           languageId,
           baseText:
-            result?.reason === 'edit_conflict' &&
+            ['edit_conflict', 'save_failed'].includes(result?.reason) &&
             typeof result.currentText === 'string'
               ? result.currentText
               : editingCell.baseText,
@@ -3004,7 +2941,7 @@ const ControlPage = () => {
               ? '這句字幕已被其他操作刪除；輸入草稿已保留'
               : result?.reason === 'edit_conflict'
                 ? '這句字幕已被其他控制端修改；你的草稿仍保留，請確認後再保存'
-                : '字幕尚未保存，請確認連線後再試',
+                : result?.reason === 'save_failed' ? '字幕已套用但尚未寫入，正在重試，草稿仍保留' : '字幕尚未保存，請確認連線後再試',
         })
       },
     )
@@ -4530,7 +4467,6 @@ const ControlPage = () => {
     : comparisonLanguageId === ALL_LANGUAGES_OPTION_ID
       ? '全部語言欄顯示目前字幕清單結果；要更新內容請開啟「工具 → 劇本準備與解析」重新解析。'
     : ''
-  rowRefs.current = []
 
   const transcriptionStatusLabelMap = {
     idle: '待命',
@@ -4620,9 +4556,9 @@ const ControlPage = () => {
     !isLiveOutput && roleColorEnabled && currentLine?.type !== 'direction'
       ? roleToColor(currentLine?.role, sessionMeta?.roleColors?.[currentLine?.role])
       : ''
-  const canMoveToPreviousLine = lines.length > 0 && liveCurrentIndex > 0
+  const canMoveToPreviousLine = connected && lines.length > 0 && (pendingIndex ?? liveCurrentIndex) > 0
   const canMoveToNextLine =
-    lines.length > 0 && liveCurrentIndex < lines.length - 1
+    connected && lines.length > 0 && (pendingIndex ?? liveCurrentIndex) < lines.length - 1
 
   const followSettingsButton = (
     <button type="button" className="subtle-button" onClick={() => setActivePanel(isLiveOutput && !sessionMeta?.automaticLive ? 'live' : 'follow')}>
@@ -4715,9 +4651,27 @@ const ControlPage = () => {
           <button type="button" className="subtle-button" onClick={() => setActivePanel('share')}>分享</button>
           <button type="button" className="subtle-button" aria-pressed={!rightPanelCollapsed} onClick={() => setRightPanelCollapsed(previous => !previous)}>預覽</button>
         </nav>
+        <div className="performance-strip" aria-label="演出狀態">
+          <strong role="status" className={connected ? 'online' : 'offline'}>
+            {connected ? '已連線' : controlLink === 'offline' ? '控台斷線 · 已暫停切句' : '同步中 · 已暫停切句'}
+          </strong>
+          <span className="performance-scene">{selectedCell?.name}</span>
+          <strong className="performance-cue" title="伺服器已確認的位置，投影連線狀態另列">
+            {activityEnded ? '活動已結束' : !connected ? '等待同步' : !displayEnabled ? '已遮蔽' :
+              isLiveOutput ? '即時字幕' : !lines.length ? '尚無字幕' : pendingIndex !== null ? `準備播出 ${pendingIndex + 1}` : `播出中 ${liveCurrentIndex + 1}`}
+          </strong>
+          <span>{selectedCell?.endedAt ? '本場觀看已結束' : `觀眾連線 ${connected ? audienceCount : '—'}`}</span>
+          <span className={connected && (!projectorRealtimeConnected || projectorStatusLevel === 'error') ? 'attention' : ''}
+            title={projectorStatusMessage}>投影{connected ? projectorRealtimeConnected ? projectorStatusLevel === 'error' ? '異常' : '已連線' : '未連線' : '待確認'}</span>
+          <span className={followStatusError ? 'attention' : ''}>麥克風{audioBriefLabel}</span>
+          {saveState === 'error'
+            ? <button type="button" className="offline" disabled={!connected} onClick={() => socketRef.current?.emit('control:retry-save', {sessionId})}>儲存失敗 · 重試</button>
+            : <span className="save-indicator">{!connected ? '儲存待確認' : saveState === 'saved' ? '已儲存' : saveState === 'saving' ? '儲存中…' : '等待儲存狀態'}</span>}
+        </div>
       </header>
       <WorkspaceDialog open={Boolean(activePanel)} title={WORKSPACE_PANELS[activePanel] || '設定'} onClose={() => setActivePanel(null)}>
-        {status.message && <p className={`workspace-panel-notice ${status.kind === 'error' ? 'recording-error' : ''}`} role="status">{status.message}</p>}
+        {saveState === 'error' && <p role="alert" className="recording-error">儲存失敗，正在自動重試。請先不要關閉頁面，可至「工具 → 匯入、備份與匯出」匯出副本。</p>}
+        {status.message && saveState !== 'error' && <p className={`workspace-panel-notice ${status.kind === 'error' ? 'recording-error' : ''}`} role="status">{status.message}</p>}
 <ControlSection panel="settings" activePanel={activePanel} title="節目" defaultOpen>
                 <div className="input-group">
                   <label htmlFor="program-title">節目名稱</label>
@@ -5127,6 +5081,12 @@ const ControlPage = () => {
             </div>
 
             <div className="input-group">
+              <strong>演出前劇本版本</strong>
+              <p className="input-note">每場首次連接觀眾或投影、或首次切句時自動備份，保留最近五份。下載後使用下方「匯入節目備份 JSON」還原為新節目，不影響播出。僅含該場劇本、語言與角色。</p>
+              {showBackups.map(entry => <a key={entry.id} href={`/api/session/${sessionId}/show-backups/${entry.id}`} download>
+                下載 {entry.name} · {new Date(entry.at).toLocaleString('zh-TW')}
+              </a>)}
+              {!showBackups.length && <small>尚無自動備份</small>}
               <label>節目備份 JSON</label>
               <div className="json-actions">
                 <button
@@ -5464,6 +5424,12 @@ const ControlPage = () => {
                   顏色分辨角色
                 </label>
                 <label className="checkbox-row viewer-preview-toggle">
+                  <input type="checkbox" disabled={!connected} checked={sessionMeta?.blankOnDisconnect === true}
+                    onChange={event => socketRef.current?.connected && socketRef.current.emit('setProjectorDisconnect', {sessionId, blank: event.target.checked})} />
+                  投影斷線立即黑屏
+                </label>
+                <p className="input-note">未勾選時短暫保留最後字幕。距離上次權限確認滿 15 秒將清空並重新連線。收到活動結束通知時立即黑屏。</p>
+                <label className="checkbox-row viewer-preview-toggle">
                   <input
                     type="checkbox"
                     checked={musicEffectEnabled}
@@ -5784,7 +5750,7 @@ const ControlPage = () => {
         <div className="script-column-heading" hidden={isLiveOutput && !editingModeEnabled}>
           <span>字幕格</span><div>{visibleLanguages.map(language => <span key={language.id}>{language.name}</span>)}</div>
         </div>
-        <div ref={scriptListRef} className="script-list" hidden={isLiveOutput && !editingModeEnabled}>
+        <div ref={scriptListRef} onScroll={cueRange.onScroll} className="script-list" hidden={isLiveOutput && !editingModeEnabled}>
           {lines.length === 0 && (
             <div className="empty-state">
               <p className="empty-hint">
@@ -5795,7 +5761,9 @@ const ControlPage = () => {
               </button>
             </div>
           )}
-          {lines.map((line, index) => {
+          {cueRange.before > 0 && <div aria-hidden="true" style={{height: cueRange.before}} />}
+          {cueRange.rows.map((line, offset) => {
+            const index = cueRange.start + offset
             const lineText =
               typeof line === 'string' ? line : line?.text ?? ''
             const lineType =
@@ -5878,7 +5846,7 @@ const ControlPage = () => {
                       </span>
                     )}
                     {liveCurrentIndex === index && (
-                      <span className="script-line-type type-live">播出中</span>
+                      <span className="script-line-type type-live">{!connected ? '最後位置' : activityEnded ? '已結束' : displayEnabled ? '播出中' : '已遮蔽'}</span>
                     )}
                     {musicBoundaryLabel && (
                       <span className="script-line-type type-music">
@@ -6104,6 +6072,7 @@ const ControlPage = () => {
               </div>
             )
           })}
+          {cueRange.after > 0 && <div aria-hidden="true" style={{height: cueRange.after}} />}
         </div>
         <div className="script-live-controls">
           <div className="control-actions" role="group" aria-label="字幕操作">
@@ -6119,6 +6088,7 @@ const ControlPage = () => {
             >
               <button
                 type="button"
+                disabled={!connected}
                 className={`subtitle-mode-button ${
                   subtitleControlMode === SUBTITLE_CONTROL_MODES.MANUAL
                     ? 'active'
@@ -6132,6 +6102,7 @@ const ControlPage = () => {
               </button>
               <button
                 type="button"
+                disabled={!connected}
                 className={`subtitle-mode-button ${
                   subtitleControlMode === SUBTITLE_CONTROL_MODES.AUTO
                     ? 'active'
@@ -6147,7 +6118,7 @@ const ControlPage = () => {
             <button
               type="button"
               className={`toggle-button ${displayEnabled ? 'active' : ''}`}
-              disabled={activityEnded}
+              disabled={activityEnded || !connected}
               onClick={handleToggleDisplay}
             >
               {activityEnded ? '活動已結束' : displayEnabled ? '遮蔽外部字幕' : '重新顯示字幕'}

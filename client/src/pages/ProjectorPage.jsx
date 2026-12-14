@@ -43,6 +43,8 @@ const ProjectorDisplay = ({token: resolvedProjectorToken, onExpired, onTimeout})
   const [projectorLanguageMode, setProjectorLanguageMode] = useState('single')
   const [layout, setLayout] = useState(DEFAULT_PROJECTOR_LAYOUT)
   const [roleColorEnabled, setRoleColorEnabled] = useState(true)
+  const [blankOnDisconnect, setBlankOnDisconnect] = useState(false)
+  const [lostLink, setLostLink] = useState(true)
   const [, setConnectionIssue] = useState('')
   const [hasLoadedState, setHasLoadedState] = useState(false)
   const [isFullscreen, setIsFullscreen] = useState(false)
@@ -138,6 +140,7 @@ const ProjectorDisplay = ({token: resolvedProjectorToken, onExpired, onTimeout})
     (payload) => {
       if (Number.isSafeInteger(payload?.revision) && payload.revision < layoutRevisionRef.current) return
       const next = normalizeDisplayPayload(payload)
+      setBlankOnDisconnect(payload.blankOnDisconnect === true)
       setDisplayEnabled(next.enabled)
       setLine(next.line)
       setLiveEntries(next.liveEntries)
@@ -174,12 +177,15 @@ const ProjectorDisplay = ({token: resolvedProjectorToken, onExpired, onTimeout})
       })
     }
 
+    let generation = 0
     const fetchProjectorState = async () => {
+      const requested = ++generation
       try {
         const response = await fetch(`/api/projector/${encodeURIComponent(resolvedProjectorToken)}`, {signal: controller.signal, cache: 'no-store'})
         const data = await response.json().catch(() => ({}))
         if (controller.signal.aborted) return
         if (response.status === 410) return onExpired(data)
+        if (generation !== requested) return
         if (!response.ok) throw new Error(data?.message || '無法載入投影字幕')
         applyProjectorDisplayPayload(data)
         markProjectorRecovered()
@@ -209,6 +215,8 @@ const ProjectorDisplay = ({token: resolvedProjectorToken, onExpired, onTimeout})
     })
 
     socket.on('disconnect', () => {
+      generation++
+      setLostLink(true)
       if (hasLoadedStateRef.current) {
         reportProjectorStatus({
           level: 'warning',
@@ -221,11 +229,14 @@ const ProjectorDisplay = ({token: resolvedProjectorToken, onExpired, onTimeout})
     })
 
     socket.on('projector:update', (payload) => {
+      generation++
+      setLostLink(false)
       applyProjectorDisplayPayload(payload)
       markProjectorRecovered()
     })
 
     socket.on('projector:live-update', (payload) => {
+      generation++
       const streamId =
         typeof payload?.streamId === 'string' ? payload.streamId : ''
       const revision = Number.isSafeInteger(payload?.revision)
@@ -275,11 +286,20 @@ const ProjectorDisplay = ({token: resolvedProjectorToken, onExpired, onTimeout})
       applyProjectorLayoutPayload(payload?.layout, payload?.revision)
     })
 
+    const offline = () => {
+      setLostLink(true)
+      socket.disconnect()
+    }
+    const online = () => socket.connect()
+    window.addEventListener('offline', offline)
+    window.addEventListener('online', online)
     socket.on('projector:expired', onExpired)
     const stopWatching = watchPublicAccess(socket, onExpired, onTimeout)
     void fetchProjectorState()
     const intervalId = window.setInterval(fetchProjectorState, PUBLIC_STATE_REFRESH_INTERVAL_MS)
     return () => {
+      window.removeEventListener('offline', offline)
+      window.removeEventListener('online', online)
       stopWatching()
       controller.abort()
       window.clearInterval(intervalId)
@@ -443,6 +463,7 @@ const ProjectorDisplay = ({token: resolvedProjectorToken, onExpired, onTimeout})
 
   const resolvedLayout = normalizeProjectorLayout(layout)
   const projectorStyle = {
+    background: lostLink && blankOnDisconnect ? '#000' : undefined,
     '--projector-font-scale': Math.max(resolvedLayout.fontSizePercent, 0) / 100,
     '--projector-block-width': `${resolvedLayout.widthPercent}vw`,
     '--projector-offset-x': `${resolvedLayout.offsetX}vw`,
@@ -487,7 +508,7 @@ const ProjectorDisplay = ({token: resolvedProjectorToken, onExpired, onTimeout})
         aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
       />
 
-      <div className="projector-stage">
+      <div className="projector-stage" style={lostLink && blankOnDisconnect ? {visibility: 'hidden'} : undefined}>
         <div className="projector-subtitle-block">
           {shouldRenderLiveFeed && !captionPresentation.performance ? (
             <div className="projector-live-feed">
