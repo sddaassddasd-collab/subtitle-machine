@@ -320,6 +320,10 @@ export const resolveLanguageDisplayList = (
   return selectedLanguage ? [selectedLanguage] : [primaryLanguage]
 }
 
+// Lightness at 30° intervals from red back to red. Yellow and cyan look
+// brighter on black than blue at the same HSL lightness.
+const roleLightness = [69, 63, 51, 54, 57, 56, 55, 67, 71, 70, 68, 68, 69]
+
 export const roleToColor = (role) => {
   if (!role) return ''
   let hash = 0
@@ -328,5 +332,8 @@ export const roleToColor = (role) => {
   }
   // Keep blue-violet roles readable on the black subtitle background.
   const hue = hash >= 235 && hash <= 305 ? 165 + Math.round((hash - 235) / 2) : hash
-  return `hsl(${hue}deg 90% 76%)`
+  const sector = Math.floor(hue / 30)
+  const start = roleLightness[sector]
+  const lightness = Math.round(start + (roleLightness[sector + 1] - start) * (hue % 30) / 30)
+  return `hsl(${hue}deg 45% ${lightness}%)`
 }

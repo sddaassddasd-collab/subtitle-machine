@@ -1,7 +1,16 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {PublicDisplayGate, publicViewMode} from '../src/lib/public-display.js'
-import {normalizeDisplayPayload} from '../src/lib/displayPayload.js'
+import {normalizeDisplayPayload, roleToColor} from '../src/lib/displayPayload.js'
+
+test('muted role colors preserve existing hues and compensate for brightness on black', () => {
+  assert.equal(roleToColor(''), '')
+  assert.equal(roleToColor(undefined), '')
+  assert.equal(roleToColor('爸爸'), 'hsl(40deg 45% 59%)')
+  assert.equal(roleToColor('夏天'), 'hsl(234deg 45% 70%)')
+  // Keep the existing blue-violet to teal mapping.
+  assert.equal(roleToColor('妹妹'), 'hsl(172deg 45% 55%)')
+})
 
 test('ordinary links always default to viewer; only explicit mode selects prompter', () => {
   assert.equal(publicViewMode(''), 'viewer')
