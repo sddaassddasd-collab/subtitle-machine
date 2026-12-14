@@ -1,3 +1,5 @@
+export {roleToColor} from './roleColors.js'
+
 const normalizeInt = (rawValue, fallback, min = null, max = null) => {
   const parsed = Number(rawValue)
   if (!Number.isFinite(parsed)) return fallback
@@ -105,6 +107,7 @@ export const normalizeDisplayPayload = (payload) => {
             line.musicText.trim()
               ? line.musicText.trim()
               : '',
+          roleColor: line.roleColor,
           role:
             typeof line.role === 'string' && line.role.trim()
               ? line.role.trim()
@@ -318,22 +321,4 @@ export const resolveLanguageDisplayList = (
   }
 
   return selectedLanguage ? [selectedLanguage] : [primaryLanguage]
-}
-
-// Lightness at 30° intervals from red back to red. Yellow and cyan look
-// brighter on black than blue at the same HSL lightness.
-const roleLightness = [69, 63, 51, 54, 57, 56, 55, 67, 71, 70, 68, 68, 69]
-
-export const roleToColor = (role) => {
-  if (!role) return ''
-  let hash = 0
-  for (let index = 0; index < role.length; index += 1) {
-    hash = (hash * 31 + role.charCodeAt(index)) % 360
-  }
-  // Keep blue-violet roles readable on the black subtitle background.
-  const hue = hash >= 235 && hash <= 305 ? 165 + Math.round((hash - 235) / 2) : hash
-  const sector = Math.floor(hue / 30)
-  const start = roleLightness[sector]
-  const lightness = Math.round(start + (roleLightness[sector + 1] - start) * (hue % 30) / 30)
-  return `hsl(${hue}deg 45% ${lightness}%)`
 }

@@ -207,7 +207,7 @@ function Timeline({line, currentIndex, cueWindow, viewerToken, languageId, roleC
       <div className="follow-prompter-track" ref={track}>
         {displayRows.map(row => {
           const current = row.key === active
-          const color = current && !live && roleColorEnabled && row.item?.type !== 'direction' ? roleToColor(row.item?.role) : ''
+          const color = current && !live && roleColorEnabled && row.item?.type !== 'direction' ? roleToColor(activeItem?.role, activeItem?.roleColor) : ''
           return <div className="follow-prompter-cue" key={row.key} data-cue={row.key}
             aria-current={current ? 'true' : undefined} style={color ? {color} : undefined}>
             {row.text || (row.item?.type === 'direction' ? '（舞台指示）' : '等待字幕…')}

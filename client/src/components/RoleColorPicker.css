@@ -1,0 +1,48 @@
+.role-color-trigger {
+  width: 1.6rem;
+  height: 1.6rem;
+  flex: none;
+  padding: 0;
+  border-radius: 50%;
+  border: 2px solid #ffffff40;
+  box-shadow: 0 0 0 2px #070d18;
+}
+.role-color-trigger:hover, .role-color-trigger:focus-visible { outline: 2px solid white; }
+.role-color-editor {
+  width: min(25rem, calc(100vw - 1.5rem));
+  max-height: 94dvh;
+  padding: clamp(.8rem, 4vw, 1.25rem);
+  color: #e2e8f0;
+  background: #101b2d;
+  border: 1px solid #475569;
+  border-radius: 14px;
+  box-shadow: 0 24px 64px #0008;
+}
+.role-color-editor::backdrop { background: #020617ad; }
+.role-color-editor form { display: grid; grid-template-columns: minmax(0, 1fr); gap: .9rem; }
+.role-color-editor header, .role-color-editor footer, .role-color-fields,
+.role-color-fields label, .role-brightness { display: flex; gap: .6rem; align-items: center; }
+.role-color-editor h3 { font-size: 1rem; margin: 0; overflow-wrap: anywhere; }
+.role-color-editor header span { margin-left: auto; flex: none; font-size: .78rem; color: #aac9ef; }
+.role-color-preview {
+  background: black;
+  border-radius: .5rem;
+  font-size: 1.25rem;
+  font-weight: 600;
+  text-align: center;
+  padding: 1.35rem .75rem;
+  overflow-wrap: anywhere;
+}
+.role-swatches { display: grid; grid-template-columns: repeat(6, 1fr); gap: .5rem; }
+.role-swatches button { height: 2.3rem; padding: 0; color: #101b2d; font-weight: 800; }
+.role-swatches button:is(:hover, :focus-visible, [aria-pressed=true]) { outline: 2px solid white; outline-offset: 1px; }
+.role-color-fields input[type=color] { width: 3rem; height: 2.5rem; padding: .15rem; cursor: pointer; }
+.role-color-fields label { min-width: 0; flex: 1; }
+.role-color-fields input[type=text] { font: 1rem monospace; letter-spacing: .06em; }
+.role-brightness input[type=range] { flex: 1; min-width: 0; padding: 0; accent-color: #93c5fd; }
+.role-brightness output { min-width: 3.5rem; text-align: right; font-variant-numeric: tabular-nums; }
+.role-color-note { color: #afc1d8; font-size: .82rem; }
+.role-color-note strong { color: #fcd090; }
+.role-color-editor footer { flex-wrap: wrap; justify-content: flex-end; }
+.role-color-editor footer button { font-size: .9rem; padding: .55rem .75rem; }
+.role-color-editor footer .role-reset { padding-inline: 0; margin-right: auto; color: #a5ccff; background: transparent; }

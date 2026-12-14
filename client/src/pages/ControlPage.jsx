@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import QRCode from 'qrcode'
+import RoleColorPicker from '../components/RoleColorPicker'
 import ProjectorLanguageSettings from '../components/ProjectorLanguageSettings'
 import RecordingsPanel from '../components/RecordingsPanel'
 import ScriptRecognitionSettings from '../components/ScriptRecognitionSettings'
@@ -4071,6 +4072,15 @@ const ControlPage = () => {
     )
   }
 
+  const handleRoleColor = (role, color) => performSessionMutation(
+    () => fetch(`/api/session/${sessionId}/role-color`, {
+      method: 'PUT',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({role, color}),
+    }),
+    {successMessage: color ? `已更新「${role}」的字幕顏色` : `「${role}」已恢復自動配色`},
+  )
+
   const handleRenameRole = async (roleName) => {
     if (!sessionId || !roleName) return
     const name = window.prompt('重新命名角色', roleName)
@@ -4580,7 +4590,7 @@ const ControlPage = () => {
   }
   const previewRoleColor =
     !isLiveOutput && roleColorEnabled && currentLine?.type !== 'direction'
-      ? roleToColor(currentLine?.role)
+      ? roleToColor(currentLine?.role, sessionMeta?.roleColors?.[currentLine?.role])
       : ''
   const canMoveToPreviousLine = lines.length > 0 && liveCurrentIndex > 0
   const canMoveToNextLine =
@@ -4860,6 +4870,8 @@ const ControlPage = () => {
                 )}
                 {existingRoleOptions.map((roleName) => (
                   <div key={roleName} className="language-pill">
+                    <RoleColorPicker role={roleName} color={sessionMeta?.roleColors?.[roleName]}
+                      enabled={roleColorEnabled} onSave={handleRoleColor} />
                     <span>{roleName}</span>
                     <button
                       type="button"
@@ -4879,7 +4891,7 @@ const ControlPage = () => {
                 ))}
               </div>
               <span className="input-note">
-                改名會同步更新所有場次裡使用此角色的字幕行。
+                點選色塊可調整角色字幕顏色。所有場次共用設定，改名會保留自訂顏色。
               </span>
             </div>
 

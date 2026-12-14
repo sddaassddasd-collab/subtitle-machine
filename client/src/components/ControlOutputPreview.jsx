@@ -14,6 +14,6 @@ export default function ControlOutputPreview({payload, scope}) {
     enabled={out.enabled} source={out.line?.type === 'direction' && out.source !== 'transcription' ? 'direction' : out.source}
     scriptRows={languages.map(l => ({id: l.id, text: resolveLineText(out.line, l.id)}))} liveRows={rows}
     entryId={out.source === 'transcription' ? entries.at(-1)?.id || '' : out.line?.id || ''}
-    color={out.roleColorEnabled && out.source !== 'transcription' ? roleToColor(out.line?.role) : ''}
+    color={out.roleColorEnabled && out.source !== 'transcription' ? roleToColor(out.line?.role, out.line?.roleColor) : ''}
     animation={out.captionPresentation.performance && out.captionPresentation.animation} className="viewer-preview-text" strong/>
 }

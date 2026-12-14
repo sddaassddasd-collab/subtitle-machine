@@ -468,7 +468,7 @@ const ProjectorDisplay = ({token: resolvedProjectorToken, onExpired, onTimeout})
         .filter((entry) => entry.text.trim())
     : []
   const scriptTextColor =
-    roleColorEnabled && shouldRenderScriptText ? roleToColor(line?.role) : ''
+    roleColorEnabled && shouldRenderScriptText ? roleToColor(line?.role, line?.roleColor) : ''
   const entries =
     liveEntries.length > 0
       ? liveEntries

@@ -54,11 +54,11 @@ function fixture() {
   `),filename);
   return loaded.exports();
 }
-async function request(app,route,{cookie='',body}={}) {
+async function request(app,route,{cookie='',body,method=body?'POST':'GET'}={}) {
   const bytesIn=body ? Buffer.from(JSON.stringify(body)) : null;
   const req=Readable.from(bytesIn ? [bytesIn] : []);
   const headers={cookie,'content-type':'application/json','content-length':String(bytesIn?.length || 0)};
-  Object.assign(req,{method:body?'POST':'GET',url:route,originalUrl:route,headers,httpVersion:'1.0',httpVersionMajor:1,httpVersionMinor:0});
+  Object.assign(req,{method,url:route,originalUrl:route,headers,httpVersion:'1.0',httpVersionMajor:1,httpVersionMinor:0});
   const chunks=[],socket=new Duplex({read(){},write(chunk,_encoding,done){chunks.push(Buffer.from(chunk));done();}});
   socket.remoteAddress='127.0.0.1';req.socket=socket;req.connection=socket;
   const res=new http.ServerResponse(req);res.assignSocket(socket);
@@ -241,4 +241,61 @@ test('rotation invalidates every public link even after undo and requires valid 
     c.send('join',{role,sessionId:session.id,viewerToken:old[1],projectorToken});
     assert.match(c.events.at(-1).name,/:expired$/);
   }
+});
+
+test('role colors follow the role across displays, scenes, editing history and backup import', async t => {
+  const f = fixture(); t.after(() => f.dispose());
+  const {session, cookie} = f;
+  const root = '/api/session/' + session.id;
+  const change = (path, body, method = 'PUT') => request(f.app, root + path, {cookie, body, method});
+  const role = '說書人', color = '#A9CEBA';
+  const viewer = f.connect();
+  viewer.send('join', {role: 'prompter', viewerToken: session.cells[0].viewerToken, followOnly: true});
+  const saved = await change('/role-color', {role, color: color.toLowerCase()});
+  assert.equal(saved.status, 200);
+  assert.equal(saved.payload.session.roleColors[role], color);
+  assert.equal(saved.payload.output.line.roleColor, color);
+  assert.equal(f.stored().roleColors[role], color);
+  const snapshot = f.broadcasts.at(-1).payload;
+  assert.equal(snapshot.line.roleColor, color);
+  assert.equal(snapshot.cueWindow.lines[2].roleColor, color);
+  assert.equal(snapshot.cueWindow.lines[1].roleColor, undefined);
+  assert.equal(snapshot.roleColors, undefined);
+  session.selectedCellId = f.other.id;
+  assert.equal(f.payload(f.other.id).line.roleColor, color);
+  const renamed = await change('/roles/' + encodeURIComponent(role), {name: '旁白'});
+  assert.deepEqual(renamed.payload.session.roleColors, {旁白: color});
+  assert.equal(renamed.payload.output.line.role, '旁白');
+  assert.equal(renamed.payload.output.line.roleColor, color);
+  const backup = await request(f.app, root + '/backup', {cookie});
+  const restored = await request(f.app, '/api/session/import', {cookie, body: backup.payload});
+  assert.equal(restored.status, 201);
+  assert.deepEqual(restored.payload.session.roleColors, {旁白: color});
+  assert.equal(restored.payload.output.line.roleColor, color);
+  const reset = await change('/role-color', {role: '旁白', color: null});
+  assert.deepEqual(reset.payload.session.roleColors, {});
+  assert.equal(reset.payload.output.line.roleColor, undefined);
+  assert.equal((await change('/undo', {}, 'POST')).payload.output.line.roleColor, color);
+  assert.equal((await change('/redo', {}, 'POST')).payload.output.line.roleColor, undefined);
+  await change('/undo', {}, 'POST');
+  const deleted = await change('/roles/' + encodeURIComponent('旁白'), undefined, 'DELETE');
+  assert.deepEqual(deleted.payload.session.roleColors, {});
+});
+
+test('color changes require ownership, an existing role and a valid hex code or explicit reset', async t => {
+  const f = fixture(); t.after(() => f.dispose());
+  const root = '/api/session/' + f.session.id;
+  const put = (body, cookie = f.cookie) => request(f.app, root + '/role-color', {method: 'PUT', cookie, body});
+  const role = '說書人';
+  assert.equal((await put({role, color: '#ffee00'}, '')).status, 401);
+  assert.equal((await put({role: '無此角色', color: '#ffee00'})).status, 404);
+  for (const color of [undefined, '', '#afd', 'red', '#00ff00ff', ['#ffee00']]) {
+    assert.equal((await put({role, color})).status, 400);
+  }
+  await request(f.app, root + '/roles', {cookie: f.cookie, body: {name: '__proto__'}});
+  assert.equal((await put({role: '__proto__', color: '#ffee00'})).payload.session.roleColors.__proto__, '#FFEE00');
+  const backup = await request(f.app, root + '/backup', {cookie: f.cookie});
+  backup.payload.session.roleColors = {[role]: 'invalid', '無此角色': '#112233'};
+  const restored = await request(f.app, '/api/session/import', {cookie: f.cookie, body: backup.payload});
+  assert.deepEqual(restored.payload.session.roleColors, {});
 });

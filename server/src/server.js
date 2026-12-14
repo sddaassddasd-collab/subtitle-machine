@@ -3748,9 +3748,20 @@ function collectSessionRoleNames(session) {
   return Array.from(roles).sort((left, right) => left.localeCompare(right, 'zh-Hant'));
 }
 
+function isRoleColor(value) {
+  return typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value);
+}
+
 function ensureSessionRoles(session) {
   if (!session || typeof session !== 'object') return [];
   session.roles = collectSessionRoleNames(session);
+  // Role names are user input, including names like "constructor" or "__proto__".
+  const colors = Object.create(null);
+  for (const role of session.roles) {
+    const color = session.roleColors?.[role];
+    if (isRoleColor(color)) colors[role] = color.toUpperCase();
+  }
+  session.roleColors = colors;
   return session.roles;
 }
 
@@ -3774,6 +3785,9 @@ function renameSessionRole(session, previousRole, nextRole) {
     ...session,
     roles: [...(Array.isArray(session.roles) ? session.roles : []), newName],
   }).filter((role) => role !== oldName);
+  // Merging into an existing role preserves the destination's explicit color.
+  if (session.roleColors[oldName]) session.roleColors[newName] ??= session.roleColors[oldName];
+  delete session.roleColors[oldName];
   return true;
 }
 
@@ -3793,6 +3807,7 @@ function deleteSessionRole(session, roleName) {
   }
 
   session.roles = collectSessionRoleNames(session).filter((role) => role !== targetRole);
+  delete session.roleColors[targetRole];
   return true;
 }
 
@@ -3834,6 +3849,7 @@ function captureSessionSnapshot(session) {
       title: session.title,
       languages: session.languages,
       roles: session.roles,
+      roleColors: session.roleColors,
       cells: session.cells,
       sharedLines: session.lines,
       selectedCellId: session.selectedCellId,
@@ -3867,6 +3883,7 @@ function restoreSessionSnapshot(session, snapshot) {
     ? snapshot.languages
     : session.languages;
   session.roles = Array.isArray(snapshot.roles) ? snapshot.roles : session.roles;
+  session.roleColors = snapshot.roleColors;
   // Undo must never restore revoked QR codes or reopen an event.
   if (Array.isArray(snapshot.cells)) {
     const tokens = new Map(session.cells.map(cell => [cell.id, cell.viewerToken]));
@@ -4211,6 +4228,7 @@ function serializeSessionForStorage(session) {
       isPrimary: language.isPrimary === true,
     })),
     roles: normalized.roles,
+    roleColors: normalized.roleColors,
     cells: normalized.cells.map((cell) => ({
       id: cell.id,
       name: cell.name,
@@ -8210,6 +8228,7 @@ function getSessionSummary(session) {
     })),
     languages: normalized.languages,
     roles: normalized.roles,
+    roleColors: normalized.roleColors,
     recordings: normalized.recordings.map(recording => publicRecording(recording)),
     activeRecordingId: normalized.activeRecordingId,
   };
@@ -8412,7 +8431,10 @@ function getViewerPayload(session, viewerCellId = null, options = {}) {
 
 function toDisplayLine(session, line) {
   const publicLine = toPublicLine(line);
-  return publicLine ? {...publicLine, type: effectiveCueType(session, publicLine)} : null;
+  if (!publicLine) return null;
+  const type = effectiveCueType(session, publicLine);
+  const color = publicLine.role && session.roleColors?.[publicLine.role];
+  return {...publicLine, type, ...(color && type === LINE_TYPES.DIALOGUE ? {roleColor: color} : {})};
 }
 
 function getViewerPayloadBase(session, viewerCellId = null, options = {}) {
@@ -11947,6 +11969,29 @@ app.post('/api/session/:sessionId/roles', requireAuth, (req, res) => {
   });
   persistSession(session);
   broadcastControlState(session.id);
+  res.json(getControlPayload(session));
+});
+
+app.put('/api/session/:sessionId/role-color', requireAuth, (req, res) => {
+  const session = getOwnedSessionFromRequest(req, res);
+  if (!session) return;
+  const role = normalizeRoleName(req.body?.role);
+  if (!role || !session.roles.includes(role)) {
+    return res.status(404).json({error: '找不到角色'});
+  }
+  const color = req.body?.color;
+  if (color !== null && !isRoleColor(color)) {
+    return res.status(400).json({error: '請輸入六位 HEX 色碼，例如 #D48C8C'});
+  }
+  const next = color === null ? null : color.toUpperCase();
+  if ((session.roleColors[role] ?? null) !== next) {
+    pushSessionHistory(session);
+    if (next === null) delete session.roleColors[role];
+    else session.roleColors[role] = next;
+    persistSession(session);
+    broadcastControlState(session.id);
+    broadcastViewerState(session.id);
+  }
   res.json(getControlPayload(session));
 });
 

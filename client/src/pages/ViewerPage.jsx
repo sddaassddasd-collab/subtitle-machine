@@ -506,7 +506,7 @@ const ViewerDisplay = ({token: resolvedViewerToken, onExpired, onTimeout}) => {
   }`
 
   const roleColor =
-    roleColorEnabled && !isStageDirection ? roleToColor(line?.role) : ''
+    roleColorEnabled && !isStageDirection ? roleToColor(line?.role, line?.roleColor) : ''
   const liveFeedClassName = `viewer-live-feed${
     musicActive ? ' with-music-banner' : ''
   }`
