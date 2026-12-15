@@ -9,6 +9,7 @@ import ScreenAwake from '../components/ScreenAwake'
 import {readPreference, savePreference, preferredMode} from '../lib/viewer-preferences'
 import { PublicDisplayGate } from '../lib/public-display'
 import { io } from 'socket.io-client'
+import {applyCueDelta, viewerSocketOptions, viewerStartDelay} from '../lib/cue-delta'
 import { useAutoFollowDisplayAck } from '../lib/useAutoFollowDisplayAck'
 import {
   normalizeDisplayPayload,
@@ -270,12 +271,17 @@ const ViewerDisplay = ({token: resolvedViewerToken, onExpired, onTimeout}) => {
     liveTranslationPatchRef.current = { streamId: '', revision: 0 }
     const controller = new AbortController()
     let active = true
-    const socket = io()
+    const socket = io(viewerSocketOptions)
+    let connectTimer
+    const scheduleConnect = recovering => {
+      clearTimeout(connectTimer)
+      connectTimer = setTimeout(() => { if (active && !socket.connected) socket.connect() }, viewerStartDelay(recovering))
+    }
     socketRef.current = socket
     const joinViewerSession = () => {
       if (!socket.connected) return
       const role = gateRef.current.mode === 'prompter' ? 'prompter' : 'viewer'
-      socket.emit('join', { viewerToken: resolvedViewerToken, role, followOnly: role === 'prompter' })
+      socket.emit('join', { viewerToken: resolvedViewerToken, role, followOnly: role === 'prompter', cueDeltas: true })
       socket.emit('viewer:live-language', {
         languageCode:
           lineSourceRef.current === 'transcription'
@@ -325,6 +331,8 @@ const ViewerDisplay = ({token: resolvedViewerToken, onExpired, onTimeout}) => {
     }
 
     socket.on('connect', () => {
+      gateRef.current.reset()
+      prompterDisplayPayload.current = null
       clearRecoveryTimer()
       joinViewerSession()
       setConnectionIssue('')
@@ -344,6 +352,18 @@ const ViewerDisplay = ({token: resolvedViewerToken, onExpired, onTimeout}) => {
 
     socket.on('viewer:update', payload => applyViewerPayload(payload, 'viewer'))
     socket.on('prompter:update', payload => applyViewerPayload(payload, 'prompter'))
+    socket.on('prompter:delta', patch => {
+      const gate = gateRef.current
+      if (gate.mode !== 'prompter' || patch?.viewerRevision <= gate.revision) return
+      const payload = applyCueDelta(prompterDisplayPayload.current, patch)
+      if (payload) applyViewerPayload(payload, 'prompter')
+      else {
+        // A missed update can only be repaired by a new, authorized snapshot.
+        gate.reset()
+        prompterDisplayPayload.current = null
+        joinViewerSession()
+      }
+    })
 
     const applyLiveUpdate = (payload, requestedMode) => {
       if (requestedMode !== gateRef.current.mode) return
@@ -416,18 +436,21 @@ const ViewerDisplay = ({token: resolvedViewerToken, onExpired, onTimeout}) => {
         joinViewerSession()
         return
       }
-      socket.connect()
+      scheduleConnect(true)
       scheduleRecoveryFetch()
     }
     const offline = () => {
+      clearTimeout(connectTimer)
       setConnectionIssue('網路中斷，正在重新連線')
       socket.disconnect()
     }
     window.addEventListener('offline', offline)
     window.addEventListener('online', recoverConnection)
+    scheduleConnect(false)
 
     return () => {
       active = false
+      clearTimeout(connectTimer)
       stopWatching()
       controller.abort()
       socket.removeAllListeners()
@@ -453,7 +476,7 @@ const ViewerDisplay = ({token: resolvedViewerToken, onExpired, onTimeout}) => {
         selectedLiveLanguage,
       )
     }
-    socketRef.current?.emit('viewer:live-language', {
+    if (socketRef.current?.connected) socketRef.current.emit('viewer:live-language', {
       languageCode:
         lineSource === 'transcription' ? effectiveLiveLanguage : 'source',
     })

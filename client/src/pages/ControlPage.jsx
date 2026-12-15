@@ -1037,6 +1037,7 @@ const ControlPage = () => {
   const [saveState, setSaveState] = useState('loading')
   const [showBackups, setShowBackups] = useState([])
   const [audienceCount, setAudienceCount] = useState(0)
+  const [serverLoad, setServerLoad] = useState(null)
   const connected = controlLink === 'ready'
   const invalidateCue = useCallback(() => {
     pendingCueRequestRef.current = null
@@ -1898,6 +1899,7 @@ const ControlPage = () => {
       controlReady.current = false
       clearPendingLineClick()
       invalidateCue()
+      setServerLoad(null)
       setControlLink('offline')
       // Audio has its own connection and continues through control reconnects.
       setMicDiagnostics((prev) => ({
@@ -1938,6 +1940,12 @@ const ControlPage = () => {
     socket.on('connect', rejoinAndRefresh)
     socket.on('connect', markSocketConnected)
     socket.on('connect_error', markSocketDisconnected)
+    let loadTimer
+    socket.on('control:load', sample => {
+      clearTimeout(loadTimer)
+      setServerLoad(sample)
+      loadTimer = setTimeout(() => setServerLoad(null), 7500)
+    })
     socket.on('control:save', ({status}) => setSaveState(status))
     socket.on('control:backups', setShowBackups)
     socket.on('control:audience', ({cellId, count}) => {
@@ -1972,6 +1980,7 @@ const ControlPage = () => {
 
     return () => {
       captureRecovery.cancel()
+      clearTimeout(loadTimer)
       window.removeEventListener('offline', offline)
       window.removeEventListener('online', online)
       disposed = true
@@ -4664,6 +4673,11 @@ const ControlPage = () => {
           <span className={connected && (!projectorRealtimeConnected || projectorStatusLevel === 'error') ? 'attention' : ''}
             title={projectorStatusMessage}>投影{connected ? projectorRealtimeConnected ? projectorStatusLevel === 'error' ? '異常' : '已連線' : '未連線' : '待確認'}</span>
           <span className={followStatusError ? 'attention' : ''}>麥克風{audioBriefLabel}</span>
+          {connected && <button type="button" className={serverLoad?.warning ? 'offline' : 'load-button'}
+            aria-haspopup="dialog" onClick={() => setAudioDiagnosticsOpen(true)}
+            title="查看伺服器 CPU、記憶體及事件迴圈延遲">
+            {!serverLoad ? '負載待確認' : serverLoad.warning ? '伺服器負載偏高' : `伺服器 ${serverLoad.lag} ms`}
+          </button>}
           {saveState === 'error'
             ? <button type="button" className="offline" disabled={!connected} onClick={() => socketRef.current?.emit('control:retry-save', {sessionId})}>儲存失敗 · 重試</button>
             : <span className="save-indicator">{!connected ? '儲存待確認' : saveState === 'saved' ? '已儲存' : saveState === 'saving' ? '儲存中…' : '等待儲存狀態'}</span>}
@@ -6163,6 +6177,14 @@ const ControlPage = () => {
             <span title={status.message}>{status.message}</span>
           </div>
           <ControlStatusDetails open={audioDiagnosticsOpen} onClose={() => setAudioDiagnosticsOpen(false)}>
+            <section className="server-load-details">
+              <strong>伺服器負載</strong>
+              {connected && serverLoad ? <>
+                <div>CPU {serverLoad.cpuPercent}% · 記憶體 {serverLoad.memoryMiB} MiB · 事件迴圈最高延遲 {serverLoad.lag} ms</div>
+                <small>每兩秒更新。CPU 以一個核心為 100%。延遲為伺服器忙碌時間，不含觀眾網路。</small>
+                {serverLoad.warning && <p role="alert">負載偏高，請分批引導觀眾進場，避免集體重新整理。</p>}
+              </> : <p>正在等待伺服器回報</p>}
+            </section>
             <ControlStatusSummary live={isLiveOutput}
               automatic={subtitleControlMode === SUBTITLE_CONTROL_MODES.AUTO}
               status={isLiveOutput ? transcriptionStatusLabel : `${autoFollowStatusLabel} · ${transcriptionStatusLabel}`}

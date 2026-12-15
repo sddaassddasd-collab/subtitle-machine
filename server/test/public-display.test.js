@@ -321,6 +321,7 @@ test('ending one scene only expires its audience, including legacy and translati
     subscribe('single', {role: 'viewer', viewerToken: first.viewerToken}),
     subscribe('follow', {role: 'prompter', followOnly: true, viewerToken: first.viewerToken}),
     subscribe('legacy', {role: 'prompter', viewerToken: session.viewerToken}),
+    subscribe('delta', {role: 'prompter', followOnly: true, cueDeltas: true, viewerToken: first.viewerToken}),
   ];
   audience[1].send('viewer:live-language', {languageCode: 'en'});
   const next = subscribe('next', {role: 'prompter', viewerToken: second.viewerToken});
@@ -428,4 +429,31 @@ test('active audience counts connections once and opening scripts restore as a s
   assert.equal(restored.payload.lines.length, 1000);
   assert.equal(restored.payload.lines[0].translations.en, 'Line 0');
   assert.deepEqual(restored.payload.showBackups, []);
+});
+
+test('delta joins share a bounded snapshot, while scene, revision and visibility remain isolated', t => {
+  const f = fixture(); t.after(() => f.dispose());
+  function subscribe(id, cell = f.session.cells[0]) {
+    const client = f.connect(id);
+    client.send('join', {role: 'prompter', viewerToken: cell.viewerToken, followOnly: true, cueDeltas: true});
+    return client.events.at(-1).payload;
+  }
+  const lines = f.session.lines;
+  const first = subscribe('first');
+  assert.equal(first.cueWindow.lines.length, 9);
+  assert.equal(first.transcription.transcriptionContext, undefined);
+  assert.equal(subscribe('second'), first);
+  assert.equal(f.session.lines, lines);
+  assert.equal(subscribe('waiting', f.other).cueWindow, undefined);
+  f.session.currentIndex++;
+  f.broadcast();
+  const next = subscribe('later');
+  assert.notEqual(next, first);
+  assert.equal(next.currentIndex, 6);
+  f.session.displayEnabled = false;
+  f.broadcast();
+  const hidden = subscribe('hidden');
+  assert.equal(hidden.source, 'hidden');
+  assert.equal(hidden.cueWindow, undefined);
+  assert.equal(hidden.lines, undefined);
 });

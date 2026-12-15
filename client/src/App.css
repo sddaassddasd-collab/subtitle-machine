@@ -3197,3 +3197,16 @@ html.viewer-document,
 @media (max-width: 360px) {
   .public-display-header .viewer-toolbar { flex-wrap: wrap; }
 }
+
+.performance-strip .load-button {
+  font: inherit;
+  color: #bfdbfe;
+  background: #13223c;
+  border: 1px solid #334760;
+  border-radius: .35rem;
+  padding: .1rem .45rem;
+}
+.performance-strip .load-button:hover { background: #1d3556; }
+.server-load-details { color: #d6e4fa; font-size: .9rem; line-height: 1.65; }
+.server-load-details small { color: #afc1da; }
+.server-load-details [role="alert"] { color: #ffcf83; }
